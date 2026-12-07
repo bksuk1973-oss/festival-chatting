@@ -303,7 +303,7 @@ def compute_results(room: RoomState) -> dict:
         "male_ranking": male_candidates,
         "female_ranking": female_candidates,
     }
-    @app.post("/api/join")
+@app.post("/api/join")
 async def join_room(req: JoinRequest):
     if req.gender not in ("M", "F"):
         raise HTTPException(
