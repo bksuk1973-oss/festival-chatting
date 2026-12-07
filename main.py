@@ -1,3 +1,4 @@
+
 import asyncio
 import json
 import os
@@ -49,11 +50,11 @@ class VoteRequest(BaseModel):
 class RoomState:
     def __init__(self, room_id: str):
         self.room_id = room_id
-        self.phase: str = "lobby"
+        self.phase = "lobby"
         self.participants: Dict[str, dict] = {}
-        self.themes: List[str] = list(DEFAULT_THEMES)
-        self.current_theme_index: int = 0
-        self.theme_remaining_sec: int = THEME_DURATION_SECONDS
+        self.themes = list(DEFAULT_THEMES)
+        self.current_theme_index = 0
+        self.theme_remaining_sec = THEME_DURATION_SECONDS
         self.votes: Dict[str, str] = {}
         self.result_summary: Optional[dict] = None
         self.logs: List[dict] = []
@@ -114,7 +115,7 @@ class RoomState:
             "current_theme": current_theme,
             "current_theme_index": self.current_theme_index,
             "theme_step": self.current_theme_index + 1,
-            "total_theme_steps": len(self.themes) if self.themes else TOTAL_THEMES,
+            "total_theme_steps": len(self.themes),
             "theme_remaining_sec": self.theme_remaining_sec,
             "theme_duration_sec": THEME_DURATION_SECONDS,
             "votes": self.votes,
@@ -158,9 +159,9 @@ async def broadcast(room: RoomState):
         ensure_ascii=False
     )
 
-    dead: List[WebSocket] = []
+    dead = []
 
-    for ws in connections.get(room.room_id, []):
+    for ws in list(connections.get(room.room_id, [])):
         try:
             await ws.send_text(payload)
         except Exception:
@@ -172,8 +173,6 @@ async def broadcast(room: RoomState):
 
 
 async def run_themes_loop(room: RoomState):
-    """5개의 테마를 각각 90초씩 순차 진행"""
-
     try:
         total = min(len(room.themes), TOTAL_THEMES)
 
@@ -216,9 +215,7 @@ async def run_themes_loop(room: RoomState):
 
 
 def compute_results(room: RoomState) -> dict:
-    """왕, 여왕, 이성 간 상호 호감 커플 집계"""
-
-    vote_counts: Dict[str, int] = {
+    vote_counts = {
         uid: 0 for uid in room.participants
     }
 
@@ -303,6 +300,8 @@ def compute_results(room: RoomState) -> dict:
         "male_ranking": male_candidates,
         "female_ranking": female_candidates,
     }
+
+
 @app.post("/api/join")
 async def join_room(req: JoinRequest):
     if req.gender not in ("M", "F"):
@@ -318,8 +317,18 @@ async def join_room(req: JoinRequest):
         )
 
     room = get_room(req.room_id)
+
+    if room.phase != "lobby":
+        raise HTTPException(
+            status_code=400,
+            detail="행사가 이미 시작되어 지금은 입장할 수 없습니다."
+        )
+
     user_id = str(uuid.uuid4())[:8]
-    display_name = room.format_display_name(req.nickname, req.gender)
+    display_name = room.format_display_name(
+        req.nickname,
+        req.gender
+    )
 
     user = {
         "id": user_id,
@@ -341,9 +350,8 @@ async def join_room(req: JoinRequest):
 
 @app.post("/api/set-themes")
 async def set_themes(req: ThemesRequest):
-    """관리자가 입력한 5개의 테마 저장"""
-
     room = get_room(req.room_id)
+
     cleaned = [
         t.strip()
         for t in req.themes
@@ -372,14 +380,18 @@ async def set_themes(req: ThemesRequest):
 
 @app.post("/api/start-themes/{room_id}")
 async def start_themes(room_id: str):
-    """5개의 테마를 각각 90초씩 순차 진행"""
-
     room = get_room(room_id)
 
     if len(room.themes) != TOTAL_THEMES:
         raise HTTPException(
             status_code=400,
             detail="먼저 5개의 테마를 저장해 주세요."
+        )
+
+    if not room.participants:
+        raise HTTPException(
+            status_code=400,
+            detail="참가자가 한 명 이상 입장해야 테마를 시작할 수 있습니다."
         )
 
     if room.timer_task and not room.timer_task.done():
@@ -400,8 +412,6 @@ async def start_themes(room_id: str):
 
 @app.post("/api/vote")
 async def submit_vote(req: VoteRequest):
-    """이성 참가자 중 가장 호감 가는 상대 1명에게 투표"""
-
     room = get_room(req.room_id)
 
     voter = room.participants.get(req.voter_id)
@@ -456,7 +466,6 @@ async def submit_vote(req: VoteRequest):
     if len(room.votes) >= eligible_voters:
         room.result_summary = compute_results(room)
         room.phase = "result"
-
         room.add_log(
             "RESULT",
             "왕/여왕 및 상호 이성 커플 집계 완료"
@@ -472,8 +481,6 @@ async def submit_vote(req: VoteRequest):
 
 @app.post("/api/finalize-vote/{room_id}")
 async def finalize_vote(room_id: str):
-    """관리자가 투표를 마감하고 결과 집계"""
-
     room = get_room(room_id)
 
     room.result_summary = compute_results(room)
@@ -481,7 +488,7 @@ async def finalize_vote(room_id: str):
 
     room.add_log(
         "RESULT",
-        "관리자 마감으로 왕/여왕 및 상호 이성 커플 집계 완료"
+        "관리자 마감으로 왕/여왕 및 커플 집계 완료"
     )
 
     await broadcast(room)
@@ -495,20 +502,17 @@ async def finalize_vote(room_id: str):
 
 @app.post("/api/finish/{room_id}")
 async def finish_and_reset(room_id: str):
-    """최종 결과 확인 후 초기 상태로 복귀"""
-
     room = get_room(room_id)
 
     room.add_log(
         "APP_FINISHED",
-        "최종 결과 및 호감 관계도 확인 후 앱 마무리 및 초기 상태 복귀"
+        "최종 결과 및 호감 관계도 확인 후 앱 마무리"
     )
 
     room.reset_to_initial()
     room.phase = "finished"
 
     await broadcast(room)
-
     await asyncio.sleep(2.5)
 
     room.phase = "lobby"
@@ -522,8 +526,6 @@ async def finish_and_reset(room_id: str):
 
 @app.post("/api/reset/{room_id}")
 async def reset_room(room_id: str):
-    """초기 상태로 복귀"""
-
     room = get_room(room_id)
     room.reset_to_initial()
 
@@ -563,7 +565,11 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str):
     try:
         while True:
             raw = await websocket.receive_text()
-            msg = json.loads(raw)
+
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
 
             if msg.get("type") == "ping":
                 await websocket.send_text(
@@ -590,12 +596,11 @@ USER_HTML = r"""<!DOCTYPE html>
       font-family: "Pretendard", "Noto Sans KR", sans-serif;
       color: #f8f6ff;
       background:
-        radial-gradient(circle at 20% 20%, rgba(255, 110, 199, 0.28), transparent 45%),
-        radial-gradient(circle at 80% 15%, rgba(123, 97, 255, 0.35), transparent 50%),
-        radial-gradient(circle at 50% 85%, rgba(72, 229, 255, 0.22), transparent 55%),
-        linear-gradient(160deg, #0b071d 0%, #190d38 48%, #09152b 100%);
+        radial-gradient(circle at 20% 20%, rgba(255,110,199,.28), transparent 45%),
+        radial-gradient(circle at 80% 15%, rgba(123,97,255,.35), transparent 50%),
+        radial-gradient(circle at 50% 85%, rgba(72,229,255,.22), transparent 55%),
+        linear-gradient(160deg,#0b071d 0%,#190d38 48%,#09152b 100%);
       overflow-x: hidden;
-      position: relative;
     }
 
     .magic-sky {
@@ -610,7 +615,7 @@ USER_HTML = r"""<!DOCTYPE html>
       position: absolute;
       border-radius: 50%;
       filter: blur(48px);
-      opacity: 0.45;
+      opacity: .45;
       animation: floatOrb 9s ease-in-out infinite alternate;
     }
 
@@ -643,32 +648,30 @@ USER_HTML = r"""<!DOCTYPE html>
     .floating-heart {
       position: absolute;
       bottom: -40px;
-      color: rgba(255, 158, 216, 0.78);
-      text-shadow: 0 0 14px rgba(255, 110, 199, 0.85);
+      color: rgba(255,158,216,.78);
+      text-shadow: 0 0 14px rgba(255,110,199,.85);
       animation: riseHeart linear infinite;
-      user-select: none;
     }
 
     @keyframes floatOrb {
-      0% { transform: translate(0, 0) scale(1); }
-      100% { transform: translate(24px, -28px) scale(1.12); }
+      from { transform: translate(0,0) scale(1); }
+      to { transform: translate(24px,-28px) scale(1.12); }
     }
 
     @keyframes riseHeart {
       0% {
-        transform: translateY(0) translateX(0) scale(0.85) rotate(-8deg);
+        transform: translateY(0) scale(.85);
         opacity: 0;
       }
-      15% { opacity: 0.85; }
-      80% { opacity: 0.7; }
+      15% { opacity: .85; }
       100% {
-        transform: translateY(-110vh) translateX(28px) scale(1.15) rotate(12deg);
+        transform: translateY(-110vh) translateX(28px) scale(1.15);
         opacity: 0;
       }
     }
 
     @keyframes cuteBob {
-      0%, 100% { transform: translateY(0px); }
+      0%,100% { transform: translateY(0); }
       50% { transform: translateY(-6px); }
     }
 
@@ -688,24 +691,22 @@ USER_HTML = r"""<!DOCTYPE html>
     .hero-title h1 {
       margin: 0;
       font-size: 2rem;
-      text-shadow: 0 0 24px rgba(196, 148, 255, 0.65);
+      text-shadow: 0 0 24px rgba(196,148,255,.65);
     }
 
     .hero-title p {
       margin: 8px 0 0;
       color: #d9d0ff;
-      font-size: 0.96rem;
     }
 
     .glass-card {
-      background: rgba(22, 16, 48, 0.62);
+      background: rgba(22,16,48,.72);
       backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
-      border: 1px solid rgba(255, 255, 255, 0.2);
+      border: 1px solid rgba(255,255,255,.2);
       border-radius: 24px;
       padding: 24px;
       margin-bottom: 18px;
-      box-shadow: 0 16px 40px rgba(4, 2, 16, 0.48);
+      box-shadow: 0 16px 40px rgba(4,2,16,.48);
     }
 
     .glass-card h2 {
@@ -724,35 +725,56 @@ USER_HTML = r"""<!DOCTYPE html>
     input, select {
       padding: 11px 14px;
       border-radius: 14px;
-      border: 1px solid rgba(255, 255, 255, 0.25);
-      background: rgba(12, 9, 28, 0.75);
+      border: 1px solid rgba(255,255,255,.25);
+      background: rgba(12,9,28,.75);
       color: #fff;
-      font-size: 0.98rem;
+      font-size: .98rem;
     }
 
     button {
       padding: 11px 18px;
       border-radius: 14px;
-      border: 1px solid rgba(255, 200, 240, 0.45);
-      background: linear-gradient(135deg, rgba(255, 110, 199, 0.45), rgba(123, 97, 255, 0.55));
+      border: 1px solid rgba(255,200,240,.45);
+      background: linear-gradient(135deg,rgba(255,110,199,.45),rgba(123,97,255,.55));
       color: #fff;
-      font-weight: 600;
+      font-weight: 700;
       cursor: pointer;
+    }
+
+    button:disabled {
+      opacity: .55;
+      cursor: not-allowed;
     }
 
     .badge {
       display: inline-block;
-      padding: 6px 12px;
+      padding: 7px 13px;
       margin: 5px 6px 0 0;
       border-radius: 999px;
-      background: rgba(255, 255, 255, 0.14);
-      border: 1px solid rgba(255, 255, 255, 0.22);
-      font-size: 0.92rem;
+      background: rgba(255,255,255,.14);
+      border: 1px solid rgba(255,255,255,.22);
+      font-size: .92rem;
     }
 
+    .status-banner {
+      padding: 16px;
+      border-radius: 18px;
+      background: rgba(80,220,170,.13);
+      border: 1px solid rgba(130,255,210,.38);
+      margin-bottom: 14px;
+    }
+
+    .status-title {
+      font-size: 1.1rem;
+      font-weight: 800;
+      color: #c9ffe9;
+    }
+
+    .muted { color: #d9d0ff; }
+
     .cute-theme-stage {
-      background: linear-gradient(145deg, rgba(255, 166, 224, 0.22), rgba(173, 150, 255, 0.22));
-      border: 2px dashed rgba(255, 210, 242, 0.65);
+      background: linear-gradient(145deg,rgba(255,166,224,.22),rgba(173,150,255,.22));
+      border: 2px dashed rgba(255,210,242,.65);
       border-radius: 28px;
       padding: 34px 24px;
       text-align: center;
@@ -769,15 +791,13 @@ USER_HTML = r"""<!DOCTYPE html>
 
     .cute-pill {
       display: inline-flex;
-      align-items: center;
-      gap: 6px;
       padding: 6px 14px;
       border-radius: 999px;
-      background: rgba(255, 228, 247, 0.22);
-      border: 1px solid rgba(255, 228, 247, 0.55);
+      background: rgba(255,228,247,.22);
+      border: 1px solid rgba(255,228,247,.55);
       color: #fff2fc;
-      font-size: 0.9rem;
-      font-weight: 600;
+      font-size: .9rem;
+      font-weight: 700;
     }
 
     .cute-theme-text {
@@ -786,13 +806,13 @@ USER_HTML = r"""<!DOCTYPE html>
       font-size: 1.45rem;
       line-height: 1.5;
       font-weight: 700;
-      color: #ffffff;
-      text-shadow: 0 2px 16px rgba(255, 130, 210, 0.55);
+      color: #fff;
+      text-shadow: 0 2px 16px rgba(255,130,210,.55);
     }
 
     .cute-subnote {
       margin-top: 14px;
-      font-size: 0.9rem;
+      font-size: .9rem;
       color: #f3e4ff;
     }
 
@@ -808,53 +828,76 @@ USER_HTML = r"""<!DOCTYPE html>
       height: 320px;
       display: block;
       margin-top: 14px;
-      background: rgba(8, 6, 22, 0.72);
+      background: rgba(8,6,22,.72);
       border-radius: 14px;
-      border: 1px solid rgba(255, 255, 255, 0.16);
+      border: 1px solid rgba(255,255,255,.16);
+    }
+
+    .hidden { display: none !important; }
+
+    @media(max-width:560px) {
+      .hero-title h1 { font-size: 1.55rem; }
+      .glass-card { padding: 18px; }
+      .cute-theme-text { font-size: 1.2rem; }
     }
   </style>
 </head>
+
 <body>
   <div class="magic-sky" aria-hidden="true">
     <div class="magic-orb orb-1"></div>
     <div class="magic-orb orb-2"></div>
     <div class="magic-orb orb-3"></div>
 
-    <span class="floating-heart" style="left:8%; font-size:20px; animation-duration:11s; animation-delay:0s;">♥</span>
-    <span class="floating-heart" style="left:21%; font-size:28px; animation-duration:14s; animation-delay:-4s;">♡</span>
-    <span class="floating-heart" style="left:36%; font-size:18px; animation-duration:10s; animation-delay:-2s;">♥</span>
-    <span class="floating-heart" style="left:53%; font-size:26px; animation-duration:13s; animation-delay:-7s;">♥</span>
-    <span class="floating-heart" style="left:69%; font-size:22px; animation-duration:12s; animation-delay:-5s;">♡</span>
-    <span class="floating-heart" style="left:84%; font-size:30px; animation-duration:15s; animation-delay:-9s;">♥</span>
+    <span class="floating-heart" style="left:8%;font-size:20px;animation-duration:11s;">♥</span>
+    <span class="floating-heart" style="left:21%;font-size:28px;animation-duration:14s;animation-delay:-4s;">♡</span>
+    <span class="floating-heart" style="left:53%;font-size:26px;animation-duration:13s;animation-delay:-7s;">♥</span>
+    <span class="floating-heart" style="left:84%;font-size:30px;animation-duration:15s;animation-delay:-9s;">♥</span>
   </div>
 
   <main class="container">
     <header class="hero-title">
       <h1>✨ 마법의 축제 블라인드 라운지 ✨</h1>
-      <p>
-        하트와 별빛이 흐르는 공간에서 5개의 테마와 이성 투표로
-        오늘의 왕과 여왕, 커플을 만나보세요.
-      </p>
+      <p>입장 후 관리자 안내에 따라 5개의 테마와 호감 투표에 참여해 주세요.</p>
     </header>
 
     <section id="lobby-box" class="glass-card">
-      <h2>1. 입장 및 성별 선택</h2>
+      <h2>1. 입장하기</h2>
 
       <div class="row-controls">
-        <input id="nickname" placeholder="닉네임 입력" />
+        <input id="nickname" maxlength="20" placeholder="닉네임 입력" autocomplete="nickname" />
 
         <select id="gender">
           <option value="M">남자</option>
           <option value="F">여자</option>
         </select>
 
-        <button onclick="joinRoom()">방 입장하기</button>
+        <button id="join-button" onclick="joinRoom()">방 입장하기</button>
       </div>
 
-      <div id="participants-list" style="margin-top:14px;"></div>
+      <p id="join-error" class="muted" role="alert"></p>
     </section>
 
-    <section id="themes-box" class="glass-card" style="display:none;">
+    <section id="waiting-box" class="glass-card hidden">
+      <div class="status-banner">
+        <div class="status-title">✓ 입장이 완료되었습니다!</div>
+        <p id="welcome-text" style="margin:7px 0 0;">
+          관리자가 테마를 시작할 때까지 잠시 기다려 주세요.
+        </p>
+      </div>
+
+      <h2>현재 입장한 참가자 <span id="participant-count">0명</span></h2>
+
+      <div id="participants-list">
+        <span class="muted">아직 참가자가 없습니다.</span>
+      </div>
+
+      <p id="waiting-status" class="muted" style="margin-bottom:0;">
+        행사 시작을 기다리는 중입니다.
+      </p>
+    </section>
+
+    <section id="themes-box" class="glass-card hidden">
       <div class="cute-theme-stage">
         <div class="cute-chip-row">
           <span class="cute-pill">
@@ -867,68 +910,138 @@ USER_HTML = r"""<!DOCTYPE html>
         </div>
 
         <div class="cute-subnote">
-          🌸 마음속으로 살포시 생각을 정리해 보아요 🌸
+          🌸 다음 테마가 시작될 때까지 함께 참여해 주세요 🌸
+        </div>
+
+        <div id="theme-timer" style="font-size:1.1rem;font-weight:800;margin-top:16px;">
+          남은 시간 01:30
         </div>
       </div>
     </section>
 
-    <section id="voting-box" class="glass-card" style="display:none;">
+    <section id="voting-box" class="glass-card hidden">
       <h2>3. 가장 호감 가는 이성에게 투표</h2>
       <div id="opposite-list" class="vote-grid"></div>
     </section>
 
-    <section id="result-box" class="glass-card" style="display:none;">
+    <section id="result-box" class="glass-card hidden">
       <h2>4. 소개팅의 왕 · 여왕 · 커플 & 호감 관계도</h2>
-
       <div id="king-queen-result"></div>
-
       <svg id="user-graph" class="graph-svg" viewBox="0 0 760 320"></svg>
 
       <div style="margin-top:16px;">
-        <button onclick="finishFromUser()">확인 후 앱 마무리</button>
+        <button onclick="finishFromUser()">확인</button>
       </div>
     </section>
 
-    <section id="finished-box" class="glass-card" style="display:none; text-align:center;">
+    <section id="finished-box" class="glass-card hidden" style="text-align:center;">
       <h2>✨ 오늘의 축제가 마무리되었습니다 ✨</h2>
-      <p>참여해 주셔서 감사합니다. 잠시 후 초기 화면으로 돌아갑니다.</p>
+      <p>참여해 주셔서 감사합니다.</p>
     </section>
   </main>
 
   <script>
     let me = null;
     let latestState = null;
+    let ws = null;
+    let reconnectTimer = null;
 
-    const ws = new WebSocket(
-      `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/main`
-    );
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, ch => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+      }[ch]));
+    }
+
+    function connectSocket() {
+      if (
+        ws &&
+        (
+          ws.readyState === WebSocket.OPEN ||
+          ws.readyState === WebSocket.CONNECTING
+        )
+      ) {
+        return;
+      }
+
+      ws = new WebSocket(
+        `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/main`
+      );
+
+      ws.onmessage = (ev) => {
+        let msg;
+
+        try {
+          msg = JSON.parse(ev.data);
+        } catch (_) {
+          return;
+        }
+
+        if (msg.type !== 'state') return;
+
+        latestState = msg.data;
+        renderUserState(latestState);
+      };
+
+      ws.onclose = () => {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(connectSocket, 2500);
+      };
+    }
+
+    connectSocket();
+
 
     async function joinRoom() {
-      const nickname = document.getElementById('nickname').value;
+      const button = document.getElementById('join-button');
+      const nickname = document.getElementById('nickname').value.trim();
       const gender = document.getElementById('gender').value;
+      const errorBox = document.getElementById('join-error');
 
-      const res = await fetch('/api/join', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          room_id: 'main',
-          nickname,
-          gender
-        })
-      });
+      errorBox.textContent = '';
 
-      const data = await res.json();
+      if (!nickname) {
+        errorBox.textContent = '닉네임을 입력해 주세요.';
+        return;
+      }
 
-      if (res.ok) {
-        me = data.user;
+      button.disabled = true;
+      button.textContent = '입장 중...';
 
-        if (latestState) {
-          renderUserState(latestState);
+      try {
+        const res = await fetch('/api/join', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            room_id: 'main',
+            nickname,
+            gender
+          })
+        });
+
+        const data = await res.json();
+
+        if (!res.ok) {
+          throw new Error(data.detail || '입장 중 오류가 발생했습니다.');
         }
-      } else {
-        alert(data.detail || '입장 중 오류가 발생했습니다.');
+
+        me = data.user;
+        latestState = data.state;
+
+        renderUserState(latestState);
+
+      } catch (err) {
+        errorBox.textContent =
+          err.message ||
+          '서버에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.';
+      } finally {
+        button.disabled = false;
+        button.textContent = '방 입장하기';
       }
     }
 
@@ -954,6 +1067,8 @@ USER_HTML = r"""<!DOCTYPE html>
 
       if (!res.ok) {
         alert(data.detail || '투표 중 오류가 발생했습니다.');
+      } else if (data.state) {
+        renderUserState(data.state);
       }
     }
 
@@ -964,30 +1079,29 @@ USER_HTML = r"""<!DOCTYPE html>
       });
 
       me = null;
+
+      document.getElementById('lobby-box').classList.remove('hidden');
+      document.getElementById('waiting-box').classList.add('hidden');
     }
 
 
     function renderGraph(svgEl, participants, edges) {
       svgEl.innerHTML = '';
 
-      if (!participants.length) {
-        return;
-      }
+      if (!participants.length) return;
 
       const cx = 380;
       const cy = 160;
       const rx = 240;
       const ry = 105;
-
       const coords = {};
 
       participants.forEach((p, idx) => {
-        const angle =
-          (2 * Math.PI * idx) / participants.length - Math.PI / 2;
+        const a = (2 * Math.PI * idx) / participants.length - Math.PI / 2;
 
         coords[p.id] = {
-          x: cx + rx * Math.cos(angle),
-          y: cy + ry * Math.sin(angle),
+          x: cx + rx * Math.cos(a),
+          y: cy + ry * Math.sin(a),
           p
         };
       });
@@ -1000,24 +1114,22 @@ USER_HTML = r"""<!DOCTYPE html>
       defs.innerHTML = `
         <marker id="u-arrow-one" markerWidth="8" markerHeight="8"
           refX="18" refY="3" orient="auto">
-          <path d="M0,0 L0,6 L8,3 z" fill="#b794f4" />
+          <path d="M0,0 L0,6 L8,3 z" fill="#b794f4"/>
         </marker>
 
         <marker id="u-arrow-mutual" markerWidth="8" markerHeight="8"
           refX="18" refY="3" orient="auto">
-          <path d="M0,0 L0,6 L8,3 z" fill="#ff79c6" />
+          <path d="M0,0 L0,6 L8,3 z" fill="#ff79c6"/>
         </marker>
       `;
 
       svgEl.appendChild(defs);
 
-      edges.forEach((e) => {
+      edges.forEach(e => {
         const a = coords[e.from_id];
         const b = coords[e.to_id];
 
-        if (!a || !b) {
-          return;
-        }
+        if (!a || !b) return;
 
         const line = document.createElementNS(
           'http://www.w3.org/2000/svg',
@@ -1054,120 +1166,154 @@ USER_HTML = r"""<!DOCTYPE html>
         svgEl.appendChild(line);
       });
 
-      Object.values(coords).forEach(({ x, y, p }) => {
+      Object.values(coords).forEach(({x, y, p}) => {
         const g = document.createElementNS(
           'http://www.w3.org/2000/svg',
           'g'
         );
 
-        const circle = document.createElementNS(
+        const c = document.createElementNS(
           'http://www.w3.org/2000/svg',
           'circle'
         );
 
-        circle.setAttribute('cx', x);
-        circle.setAttribute('cy', y);
-        circle.setAttribute('r', '20');
-
-        circle.setAttribute(
+        c.setAttribute('cx', x);
+        c.setAttribute('cy', y);
+        c.setAttribute('r', '20');
+        c.setAttribute(
           'fill',
           p.gender === 'M' ? '#3b82f6' : '#ec4899'
         );
+        c.setAttribute('stroke', '#fff');
+        c.setAttribute('stroke-width', '2');
 
-        circle.setAttribute('stroke', '#fff');
-        circle.setAttribute('stroke-width', '2');
-
-        const label = document.createElementNS(
+        const t = document.createElementNS(
           'http://www.w3.org/2000/svg',
           'text'
         );
 
-        label.setAttribute('x', x);
-        label.setAttribute('y', y + 34);
-        label.setAttribute('text-anchor', 'middle');
-        label.setAttribute('fill', '#fff');
-        label.setAttribute('font-size', '12');
-        label.textContent = p.display_name;
+        t.setAttribute('x', x);
+        t.setAttribute('y', y + 34);
+        t.setAttribute('text-anchor', 'middle');
+        t.setAttribute('fill', '#fff');
+        t.setAttribute('font-size', '12');
+        t.textContent = p.display_name;
 
-        g.appendChild(circle);
-        g.appendChild(label);
-
+        g.append(c, t);
         svgEl.appendChild(g);
       });
     }
 
 
     function renderUserState(s) {
-      document.getElementById('lobby-box').style.display =
-        s.phase === 'lobby' ? 'block' : 'none';
+      const phase = s.phase;
+      const joined = Boolean(me);
 
-      document.getElementById('themes-box').style.display =
-        s.phase === 'themes' ? 'block' : 'none';
+      document.getElementById('lobby-box').classList.toggle(
+        'hidden',
+        joined
+      );
 
-      document.getElementById('voting-box').style.display =
-        s.phase === 'voting' ? 'block' : 'none';
+      document.getElementById('waiting-box').classList.toggle(
+        'hidden',
+        !joined || phase !== 'lobby'
+      );
 
-      document.getElementById('result-box').style.display =
-        s.phase === 'result' ? 'block' : 'none';
+      document.getElementById('themes-box').classList.toggle(
+        'hidden',
+        !joined || phase !== 'themes'
+      );
 
-      document.getElementById('finished-box').style.display =
-        s.phase === 'finished' ? 'block' : 'none';
+      document.getElementById('voting-box').classList.toggle(
+        'hidden',
+        !joined || phase !== 'voting'
+      );
 
+      document.getElementById('result-box').classList.toggle(
+        'hidden',
+        !joined || phase !== 'result'
+      );
+
+      document.getElementById('finished-box').classList.toggle(
+        'hidden',
+        phase !== 'finished'
+      );
+
+      const people = s.participants || [];
+
+      document.getElementById('participant-count').textContent =
+        `${people.length}명`;
 
       document.getElementById('participants-list').innerHTML =
-        (s.participants || [])
-          .map(p => `<span class="badge">${p.display_name}</span>`)
-          .join('');
+        people.length
+          ? people.map(
+              p => `<span class="badge">${escapeHtml(p.display_name)}</span>`
+            ).join('')
+          : '<span class="muted">아직 참가자가 없습니다.</span>';
 
+      if (me) {
+        document.getElementById('welcome-text').textContent =
+          `${me.display_name}님, 입장이 확인되었습니다. 관리자 화면에도 참가자 정보가 표시됩니다.`;
+      }
 
-      if (s.phase === 'themes') {
+      const phaseText = {
+        lobby: '관리자가 테마를 시작할 때까지 기다려 주세요.',
+        themes: '테마가 진행 중입니다.',
+        voting: '호감 투표가 시작되었습니다.',
+        result: '최종 결과가 공개되었습니다.',
+        finished: '행사가 종료되었습니다.'
+      };
+
+      document.getElementById('waiting-status').textContent =
+        phaseText[phase] || '';
+
+      if (phase === 'themes') {
         document.getElementById('theme-counter').textContent =
           `${s.theme_step} / ${s.total_theme_steps}`;
 
         document.getElementById('theme-question').textContent =
           s.current_theme || '';
+
+        const seconds = Math.max(
+          0,
+          Number(s.theme_remaining_sec) || 0
+        );
+
+        document.getElementById('theme-timer').textContent =
+          `남은 시간 ${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
       }
 
+      if (phase === 'voting') {
+        const already = Object.prototype.hasOwnProperty.call(
+          s.votes || {},
+          me?.id || ''
+        );
 
-      if (s.phase === 'voting') {
-        if (!me) {
-          document.getElementById('opposite-list').innerHTML =
-            '<p>투표하려면 먼저 입장해 주세요.</p>';
-        } else {
-          const opp = (s.participants || []).filter(
-            p => p.gender !== me.gender
-          );
+        const opposite = people.filter(
+          p => p.gender !== me?.gender
+        );
 
-          const alreadyVoted = Object.prototype.hasOwnProperty.call(
-            s.votes || {},
-            me.id
-          );
-
-          document.getElementById('opposite-list').innerHTML =
-            alreadyVoted
-              ? '<p>투표를 완료했습니다. 결과를 기다려 주세요.</p>'
-              : (
-                  opp.length
-                    ? opp.map(
-                        p => `<button onclick="sendVote('${p.id}')">♥ ${p.display_name} 에게 투표</button>`
-                      ).join('')
-                    : '<p>투표 가능한 이성 참가자가 없습니다.</p>'
-                );
-        }
+        document.getElementById('opposite-list').innerHTML =
+          already
+            ? '<p>투표를 완료했습니다. 결과를 기다려 주세요.</p>'
+            : opposite.length
+              ? opposite.map(
+                  p => `<button onclick="sendVote('${p.id}')">♥ ${escapeHtml(p.display_name)}에게 투표</button>`
+                ).join('')
+              : '<p>투표 가능한 이성 참가자가 없습니다.</p>';
       }
 
-
-      if (s.phase === 'result' && s.result) {
+      if (phase === 'result' && s.result) {
         const kings = s.result.kings
-          .map(k => k.display_name)
+          .map(k => escapeHtml(k.display_name))
           .join(', ') || '해당 없음';
 
         const queens = s.result.queens
-          .map(q => q.display_name)
+          .map(q => escapeHtml(q.display_name))
           .join(', ') || '해당 없음';
 
         const couples = s.result.couples
-          .map(c => c.label)
+          .map(c => escapeHtml(c.label))
           .join(', ') || '성사된 커플 없음';
 
         document.getElementById('king-queen-result').innerHTML = `
@@ -1178,27 +1324,17 @@ USER_HTML = r"""<!DOCTYPE html>
 
         renderGraph(
           document.getElementById('user-graph'),
-          s.participants || [],
+          people,
           s.edges || []
         );
       }
     }
-
-
-    ws.onmessage = (ev) => {
-      const msg = JSON.parse(ev.data);
-
-      if (msg.type !== 'state') {
-        return;
-      }
-
-      latestState = msg.data;
-      renderUserState(latestState);
-    };
   </script>
 </body>
 </html>
 """
+
+
 ADMIN_HTML = r"""<!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -1207,9 +1343,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   <title>관리자 - 마법의 축제 블라인드 라운지</title>
 
   <style>
-    * {
-      box-sizing: border-box;
-    }
+    * { box-sizing: border-box; }
 
     body {
       margin: 0;
@@ -1217,9 +1351,9 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       font-family: "Pretendard", "Noto Sans KR", sans-serif;
       color: #f8f6ff;
       background:
-        radial-gradient(circle at 18% 18%, rgba(255, 110, 199, 0.24), transparent 45%),
-        radial-gradient(circle at 82% 20%, rgba(123, 97, 255, 0.32), transparent 50%),
-        linear-gradient(155deg, #090617 0%, #170c33 55%, #091326 100%);
+        radial-gradient(circle at 18% 18%, rgba(255,110,199,.24), transparent 45%),
+        radial-gradient(circle at 82% 20%, rgba(123,97,255,.32), transparent 50%),
+        linear-gradient(155deg,#090617 0%,#170c33 55%,#091326 100%);
     }
 
     .wrap {
@@ -1229,17 +1363,15 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     }
 
     .card {
-      background: rgba(20, 15, 44, 0.72);
+      background: rgba(20,15,44,.72);
       backdrop-filter: blur(12px);
-      border: 1px solid rgba(255, 255, 255, 0.18);
+      border: 1px solid rgba(255,255,255,.18);
       border-radius: 22px;
       padding: 20px;
       margin-bottom: 16px;
     }
 
-    h1, h2 {
-      margin-top: 0;
-    }
+    h1, h2 { margin-top: 0; }
 
     .theme-inputs {
       display: grid;
@@ -1252,8 +1384,8 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       display: flex;
       align-items: center;
       gap: 10px;
-      background: rgba(255, 200, 240, 0.08);
-      border: 1px solid rgba(255, 210, 242, 0.28);
+      background: rgba(255,200,240,.08);
+      border: 1px solid rgba(255,210,242,.28);
       border-radius: 16px;
       padding: 10px 12px;
     }
@@ -1261,10 +1393,10 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     .theme-tag {
       padding: 5px 10px;
       border-radius: 999px;
-      background: rgba(255, 145, 214, 0.25);
+      background: rgba(255,145,214,.25);
       color: #ffe8f7;
       font-weight: 700;
-      font-size: 0.85rem;
+      font-size: .85rem;
       white-space: nowrap;
     }
 
@@ -1272,10 +1404,10 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       flex: 1;
       padding: 9px 12px;
       border-radius: 12px;
-      border: 1px solid rgba(255, 255, 255, 0.22);
-      background: rgba(10, 8, 24, 0.75);
+      border: 1px solid rgba(255,255,255,.22);
+      background: rgba(10,8,24,.75);
       color: #fff;
-      font-size: 0.95rem;
+      font-size: .95rem;
     }
 
     .btn-row {
@@ -1289,8 +1421,8 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     button {
       padding: 10px 16px;
       border-radius: 14px;
-      border: 1px solid rgba(255, 200, 240, 0.4);
-      background: linear-gradient(135deg, rgba(255, 110, 199, 0.42), rgba(123, 97, 255, 0.52));
+      border: 1px solid rgba(255,200,240,.4);
+      background: linear-gradient(135deg,rgba(255,110,199,.42),rgba(123,97,255,.52));
       color: #fff;
       font-weight: 600;
       cursor: pointer;
@@ -1301,15 +1433,15 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       padding: 5px 11px;
       margin: 4px 6px 0 0;
       border-radius: 999px;
-      background: rgba(255,255,255,0.14);
-      font-size: 0.9rem;
+      background: rgba(255,255,255,.14);
+      font-size: .9rem;
     }
 
     .highlight-box {
       padding: 14px;
       border-radius: 14px;
-      background: rgba(255, 110, 199, 0.14);
-      border: 1px solid rgba(255, 180, 230, 0.35);
+      background: rgba(255,110,199,.14);
+      border: 1px solid rgba(255,180,230,.35);
       margin-top: 10px;
     }
 
@@ -1319,16 +1451,15 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       height: 340px;
       display: block;
       margin: 12px auto 0;
-      background: rgba(8, 6, 22, 0.72);
+      background: rgba(8,6,22,.72);
       border-radius: 14px;
-      border: 1px solid rgba(255,255,255,0.15);
+      border: 1px solid rgba(255,255,255,.15);
     }
   </style>
 </head>
 
 <body>
   <div class="wrap">
-
     <h1>🎛️ 관리자 제어판 · 마법의 축제 블라인드 라운지</h1>
 
     <section class="card">
@@ -1342,53 +1473,48 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
-
     <section class="card">
-      <h2>
-        2. 진행 상태 및 참가자
-        (<span id="phase-label">lobby</span>)
-      </h2>
+      <h2>2. 진행 상태 및 참가자</h2>
 
-      <div id="admin-participants"></div>
+      <div class="highlight-box" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+        <strong>현재 입장 인원</strong>
+        <span id="admin-participant-count" style="font-size:1.6rem;font-weight:900;color:#ffe1f5;">0명</span>
+        <span id="phase-label" class="badge">입장 대기</span>
+      </div>
+
+      <h3 style="margin-bottom:6px;">입장한 참가자 명단</h3>
+
+      <div id="admin-participants" class="highlight-box">
+        <strong>아직 입장한 참가자가 없습니다.</strong>
+      </div>
+
+      <p id="admin-connection-status" style="color:#cfc5ed;font-size:.85rem;margin-bottom:0;">
+        실시간 연결 확인 중...
+      </p>
 
       <div class="btn-row">
-        <button onclick="finalizeVote()">
-          투표 마감 및 왕·여왕·커플 집계
-        </button>
-
-        <button onclick="finishApp()">
-          호감 관계도 확인 후 앱 마무리
-        </button>
+        <button onclick="finalizeVote()">투표 마감 및 왕·여왕·커플 집계</button>
+        <button onclick="finishApp()">호감 관계도 확인 후 앱 마무리</button>
       </div>
     </section>
 
-
     <section class="card">
       <h2>3. 소개팅의 왕 · 여왕 · 매칭 커플</h2>
-
       <div id="admin-winners" class="highlight-box">
         아직 결과가 집계되지 않았습니다.
       </div>
     </section>
 
-
     <section class="card">
       <h2>4. 호감 관계 도식화</h2>
 
-      <p style="margin:0; color:#d8ceff; font-size:0.9rem;">
-        핑크 양방향선 = 이성 상호 호감(커플)
-        · 연보라 화살표 = 단방향 호감 표시
+      <p style="margin:0;color:#d8ceff;font-size:.9rem;">
+        핑크 양방향선 = 이성 상호 호감(커플) · 연보라 화살표 = 단방향 호감 표시
       </p>
 
-      <svg
-        id="admin-graph"
-        class="graph-svg"
-        viewBox="0 0 760 340">
-      </svg>
+      <svg id="admin-graph" class="graph-svg" viewBox="0 0 760 340"></svg>
     </section>
-
   </div>
-
 
   <script>
     const defaultAdminThemes = [
@@ -1399,13 +1525,11 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       "오늘 밤, 가장 마음이 끌리는 사람은 누구일까요?"
     ];
 
-
     const themeInputsBox = document.getElementById('theme-inputs');
 
     themeInputsBox.innerHTML = defaultAdminThemes.map((val, idx) => `
       <div class="theme-row">
         <span class="theme-tag">🎀 테마 ${idx + 1}</span>
-
         <input
           id="theme-input-${idx}"
           type="text"
@@ -1419,6 +1543,16 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     const ws = new WebSocket(
       `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/main`
     );
+
+    ws.onopen = () => {
+      document.getElementById('admin-connection-status').textContent =
+        '● 관리자와 참가자 화면이 연결되었습니다.';
+    };
+
+    ws.onclose = () => {
+      document.getElementById('admin-connection-status').textContent =
+        '연결이 끊겼습니다. 페이지를 새로고침해 주세요.';
+    };
 
 
     function readThemeInputs() {
@@ -1443,11 +1577,9 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 
       const res = await fetch('/api/set-themes', {
         method: 'POST',
-
         headers: {
           'Content-Type': 'application/json'
         },
-
         body: JSON.stringify({
           room_id: 'main',
           themes
@@ -1467,7 +1599,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     async function startThemes() {
       const res = await fetch(
         '/api/start-themes/main',
-        { method: 'POST' }
+        {method: 'POST'}
       );
 
       const data = await res.json();
@@ -1481,7 +1613,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     async function finalizeVote() {
       const res = await fetch(
         '/api/finalize-vote/main',
-        { method: 'POST' }
+        {method: 'POST'}
       );
 
       const data = await res.json();
@@ -1510,15 +1642,12 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     function renderGraph(svgEl, participants, edges) {
       svgEl.innerHTML = '';
 
-      if (!participants.length) {
-        return;
-      }
+      if (!participants.length) return;
 
       const cx = 380;
       const cy = 170;
       const rx = 250;
       const ry = 115;
-
       const coords = {};
 
       participants.forEach((p, idx) => {
@@ -1531,7 +1660,6 @@ ADMIN_HTML = r"""<!DOCTYPE html>
           p
         };
       });
-
 
       const defs = document.createElementNS(
         'http://www.w3.org/2000/svg',
@@ -1552,14 +1680,11 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 
       svgEl.appendChild(defs);
 
-
       edges.forEach((e) => {
         const a = coords[e.from_id];
         const b = coords[e.to_id];
 
-        if (!a || !b) {
-          return;
-        }
+        if (!a || !b) return;
 
         const line = document.createElementNS(
           'http://www.w3.org/2000/svg',
@@ -1596,8 +1721,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         svgEl.appendChild(line);
       });
 
-
-      Object.values(coords).forEach(({ x, y, p }) => {
+      Object.values(coords).forEach(({x, y, p}) => {
         const g = document.createElementNS(
           'http://www.w3.org/2000/svg',
           'g'
@@ -1611,15 +1735,12 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         circle.setAttribute('cx', x);
         circle.setAttribute('cy', y);
         circle.setAttribute('r', '22');
-
         circle.setAttribute(
           'fill',
           p.gender === 'M' ? '#3b82f6' : '#ec4899'
         );
-
         circle.setAttribute('stroke', '#ffffff');
         circle.setAttribute('stroke-width', '2');
-
 
         const label = document.createElementNS(
           'http://www.w3.org/2000/svg',
@@ -1641,18 +1762,43 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     }
 
 
-    ws.onmessage = (ev) => {
-      const msg = JSON.parse(ev.data);
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, ch => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+      }[ch]));
+    }
 
-      if (msg.type !== 'state') {
+
+    ws.onmessage = (ev) => {
+      let msg;
+
+      try {
+        msg = JSON.parse(ev.data);
+      } catch (_) {
         return;
       }
 
+      if (msg.type !== 'state') return;
+
       const s = msg.data;
 
-      document.getElementById('phase-label').textContent =
-        s.phase;
+      const phaseNames = {
+        lobby: '입장 대기',
+        themes: '테마 진행 중',
+        voting: '투표 진행 중',
+        result: '결과 공개',
+        finished: '행사 종료'
+      };
 
+      document.getElementById('phase-label').textContent =
+        phaseNames[s.phase] || s.phase;
+
+      document.getElementById('admin-participant-count').textContent =
+        `${(s.participants || []).length}명`;
 
       if (Array.isArray(s.themes) && s.themes.length === 5) {
         s.themes.forEach((t, idx) => {
@@ -1664,43 +1810,34 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         });
       }
 
-
       document.getElementById('admin-participants').innerHTML =
         (s.participants || [])
           .map(
-            p => `<span class="badge">${p.display_name}</span>`
+            (p, idx) =>
+              `<span class="badge">${idx + 1}. ${escapeHtml(p.display_name)}</span>`
           )
-          .join('') || '참가자 없음';
-
+          .join('') ||
+        '<strong>아직 입장한 참가자가 없습니다.</strong>';
 
       if (s.result) {
         const kings = s.result.kings
-          .map(k => `${k.display_name} (${k.votes}표)`)
+          .map(k => `${escapeHtml(k.display_name)} (${k.votes}표)`)
           .join(', ') || '없음';
 
         const queens = s.result.queens
-          .map(q => `${q.display_name} (${q.votes}표)`)
+          .map(q => `${escapeHtml(q.display_name)} (${q.votes}표)`)
           .join(', ') || '없음';
 
         const couples = s.result.couples
-          .map(c => c.label)
+          .map(c => escapeHtml(c.label))
           .join(', ') || '성사된 커플 없음';
 
         document.getElementById('admin-winners').innerHTML = `
-          <div>
-            <strong>👑 소개팅의 왕:</strong> ${kings}
-          </div>
-
-          <div style="margin-top:6px;">
-            <strong>👸 소개팅의 여왕:</strong> ${queens}
-          </div>
-
-          <div style="margin-top:6px;">
-            <strong>💞 매칭 커플(이성 상호 호감):</strong> ${couples}
-          </div>
+          <div><strong>👑 소개팅의 왕:</strong> ${kings}</div>
+          <div style="margin-top:6px;"><strong>👸 소개팅의 여왕:</strong> ${queens}</div>
+          <div style="margin-top:6px;"><strong>💞 매칭 커플(이성 상호 호감):</strong> ${couples}</div>
         `;
       }
-
 
       renderGraph(
         document.getElementById('admin-graph'),
@@ -1708,7 +1845,6 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         s.edges || []
       );
     };
-
   </script>
 </body>
 </html>
