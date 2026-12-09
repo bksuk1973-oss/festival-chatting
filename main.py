@@ -296,7 +296,6 @@ async def submit_next_decision(req: NextThemeDecisionRequest):
             room.current_theme_index += 1
             room.next_decisions.clear()
             room.phase = "themes"
-코드를 사용할 때는 주의가 필요합니다.
 room.add_log("THEME_NEXT", f"테마 {room.current_theme_index + 1} 시작")
 else:
 room.next_decisions.clear()
