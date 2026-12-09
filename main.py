@@ -22,7 +22,7 @@ DEFAULT_THEMES = [
     "상대방에게 꼭 해주고 싶은 달콤한 한마디는?",
     "오늘 밤, 가장 마음이 끌리는 사람은 누구일까요?",
 ]
-
+GLOBAL_THEMES: List[str] = list(DEFAULT_THEMES)
 app = FastAPI(title="Festival Blind Lounge 1:1")
 
 class JoinRequest(BaseModel):
@@ -49,7 +49,7 @@ class RoomState:
         self.room_id = room_id
         self.phase: str = "lobby"
         self.participants: Dict[str, dict] = {}
-        self.themes: List[str] = list(DEFAULT_THEMES)
+        self.themes: List[str] = list(GLOBAL_THEMES)
         self.current_theme_index: int = 0
         self.next_decisions: Dict[str, str] = {}
         self.offline_choices: Dict[str, bool] = {}
@@ -188,14 +188,23 @@ async def join_room(req: JoinRequest):
 
 @app.post("/api/set-themes")
 async def set_themes(req: ThemesRequest):
-    room = get_room(req.room_id)
+    global GLOBAL_THEMES
     cleaned = [t.strip() for t in req.themes if t and t.strip()]
     if len(cleaned) != TOTAL_THEMES:
         raise HTTPException(status_code=400, detail="5개의 테마를 모두 입력해 주세요.")
-    room.themes = cleaned
+    GLOBAL_THEMES = list(cleaned)
+    if req.room_id == "ALL":
+        for r in rooms.values():
+            r.themes = list(cleaned)
+            r.add_log("THEMES_UPDATED", f"관리자 공통 5개 테마 적용: {cleaned}")
+            await broadcast(r)
+        return {"themes": GLOBAL_THEMES}
+    room = get_room(req.room_id)
+    room.themes = list(cleaned)
     room.add_log("THEMES_UPDATED", f"5개 테마 등록 완료: {cleaned}")
     await broadcast(room)
     return {"themes": room.themes, "state": room.snapshot()}
+
 
 @app.post("/api/start-themes/{room_id}")
 async def start_themes(room_id: str):
