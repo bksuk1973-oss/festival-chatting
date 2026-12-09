@@ -48,6 +48,23 @@
     .participant-chip { display: inline-block; padding: 5px 10px; margin: 3px 4px 3px 0; border-radius: 999px; font-size: 0.85rem; font-weight: 700; background: #e0f2fe; color: #0369a1; }
     .participant-chip.female { background: #fce7f3; color: #be185d; }
     .room-detail-box { margin-top: 10px; padding: 10px 12px; border-radius: 12px; background: rgba(255, 255, 255, 0.85); border: 1px solid #e2e8f0; font-size: 0.88rem; line-height: 1.5; }
+      .admin-chat-log {
+      margin-top: 10px;
+      padding: 10px;
+      border-radius: 12px;
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      max-height: 150px;
+      overflow-y: auto;
+      font-size: 0.84rem;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .admin-chat-item { line-height: 1.4; word-break: break-word; }
+    .admin-chat-item .sender-m { font-weight: 800; color: #0284c7; }
+    .admin-chat-item .sender-f { font-weight: 800; color: #db2777; }
+    .admin-chat-item .msg-time { font-size: 0.75rem; color: #94a3b8; margin-left: 4px; }
   </style>
 </head>
 <body>
@@ -169,7 +186,7 @@
       await fetch(`/api/finish/${encodeURIComponent(roomId)}`, { method: 'POST' });
     }
 
-    function renderRooms(roomsList) {
+        function renderRooms(roomsList) {
       document.getElementById('total-rooms-count').textContent = roomsList.length;
       const container = document.getElementById('rooms-container');
       if (!roomsList.length) {
@@ -190,12 +207,21 @@
         const peopleHtml = people.length
           ? people.map(p => `<span class="participant-chip ${p.gender === 'F' ? 'female' : ''}">${escapeHtml(p.display_name)}</span>`).join('')
           : '<span style="color:#94a3b8;">입장한 참가자 없음</span>';
+
         let statusDetail = '';
         if (r.phase === 'themes') statusDetail = `<strong>테마 ${r.theme_step}/${r.total_theme_steps}:</strong> ${escapeHtml(r.current_theme)}`;
         else if (r.phase === 'confirm_next') statusDetail = `계속 진행 여부 응답: <strong>${Object.keys(r.next_decisions || {}).length} / ${people.length}명</strong>`;
         else if (r.phase === 'offline_choice') statusDetail = `오프라인 만남 선택 완료: <strong>${Object.keys(r.offline_choices || {}).length} / ${people.length}명</strong>`;
         else if ((r.phase === 'result' || r.phase === 'finished') && r.result) statusDetail = `<strong>결과:</strong> ${escapeHtml(r.result.message)}`;
         else statusDetail = `인원: ${people.length} / 2명`;
+
+        const msgs = Array.isArray(r.messages) ? r.messages : new Array();
+        const chatHtml = msgs.length
+          ? msgs.map(m => {
+              const cls = m.gender === 'F' ? 'sender-f' : 'sender-m';
+              return `<div class="admin-chat-item"><span class="${cls}">${escapeHtml(m.display_name)}</span><span class="msg-time">${escapeHtml(m.time || '')}</span>: ${escapeHtml(m.text)}</div>`;
+            }).join('')
+          : '<span style="color:#94a3b8;">아직 대화 내역이 없습니다.</span>';
 
         return [
           '<div class="room-card">',
@@ -205,6 +231,7 @@
           '</div>',
           `<div>${peopleHtml}</div>`,
           `<div class="room-detail-box">${statusDetail}</div>`,
+          `<div class="admin-chat-log" id="admin-chat-${escapeHtml(r.room_id)}">${chatHtml}</div>`,
           '<div class="btn-row">',
           `<button class="btn-sky" onclick="startRoomThemes('${escapeHtml(r.room_id)}')">테마 시작</button>`,
           `<button onclick="advanceRoomTheme('${escapeHtml(r.room_id)}')">테마 넘기기</button>`,
@@ -213,7 +240,9 @@
           '</div>'
         ].join('');
       }).join('');
+
+      roomsList.forEach(r => {
+        const el = document.getElementById(`admin-chat-${r.room_id}`);
+        if (el) el.scrollTop = el.scrollHeight;
+      });
     }
-  </script>
-</body>
-</html>
