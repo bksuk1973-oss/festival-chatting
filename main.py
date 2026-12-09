@@ -298,10 +298,10 @@ async def submit_next_decision(req: NextThemeDecisionRequest):
             room.phase = "themes"
 room.add_log("THEME_NEXT", f"테마 {room.current_theme_index + 1} 시작")
 else:
-room.next_decisions.clear()
-room.offline_choices.clear()
-room.phase = "offline_choice"
-room.add_log("PHASE_OFFLINE", "5개 테마 종료, 오프라인 만남 희망 여부 선택 시작")
+    room.next_decisions.clear()
+    room.offline_choices.clear()
+    room.phase = "offline_choice"
+    room.add_log("PHASE_OFFLINE", "5개 테마 종료, 오프라인 만남 희망 여부 선택 시작")
 await broadcast(room)
 return {"ok": True, "aborted": False, "state": room.snapshot()}
 @app.post("/api/offline-choice")
