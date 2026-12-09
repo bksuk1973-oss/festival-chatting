@@ -103,6 +103,15 @@
       .form-grid, .choice-row, .duo-slots { grid-template-columns: 1fr; }
       .heart-connector { transform: rotate(90deg); }
     }
+    .chat-box { margin-top: 20px; text-align: left; background: rgba(255, 255, 255, 0.88); border: 1.5px solid #e2e8f0; border-radius: 20px; padding: 14px; }
+    .chat-list { height: 240px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 4px; margin-bottom: 10px; }
+    .chat-msg { max-width: 78%; padding: 10px 14px; border-radius: 16px; font-size: 0.94rem; line-height: 1.45; word-break: break-word; }
+    .chat-msg.mine { align-self: flex-end; background: linear-gradient(135deg, #38bdf8, #0284c7); color: #fff; border-bottom-right-radius: 4px; }
+    .chat-msg.other { align-self: flex-start; background: #fce7f3; color: #1e293b; border-bottom-left-radius: 4px; }
+    .chat-meta { font-size: 0.76rem; font-weight: 700; opacity: 0.8; margin-bottom: 3px; }
+    .chat-input-row { display: flex; gap: 8px; }
+    .chat-input-row input { flex: 1; padding: 11px 14px; border-radius: 14px; }
+    .chat-input-row button { width: auto; padding: 0 18px; border-radius: 14px; white-space: nowrap; }
   </style>
 </head>
 <body>
@@ -173,12 +182,21 @@
       </p>
     </section>
 
-    <section id="themes-box" class="modern-panel hidden">
-      <div class="theme-stage">
+        <section id="themes-box" class="modern-panel hidden">
+      <div class="theme-stage" style="padding: 24px 18px;">
         <div id="theme-dots" class="theme-progress-dots"></div>
         <span class="info-pill">🎀 테마 <span id="theme-counter">1 / 5</span></span>
-        <div id="theme-question" class="theme-question-title">테마를 불러오는 중...</div>
-        <p style="color:#64748b; font-size:0.92rem; margin-bottom:20px;">
+        <div id="theme-question" class="theme-question-title" style="margin-bottom: 8px;">테마를 불러오는 중...</div>
+
+        <div class="chat-box">
+          <div id="chat-list" class="chat-list"></div>
+          <div class="chat-input-row">
+            <input id="chat-input" type="text" maxlength="300" placeholder="메시지를 입력하고 Enter를 누르세요..." onkeydown="if(event.key==='Enter') sendChat()" />
+            <button class="btn-primary" onclick="sendChat()">전송</button>
+          </div>
+        </div>
+
+        <p style="color:#64748b; font-size:0.88rem; margin: 16px 0 12px;">
           상대방과 충분히 이야기를 나누셨다면, 아래 버튼을 눌러 다음 단계로 넘어가세요.
         </p>
         <button class="btn-primary" style="max-width:320px;" onclick="advanceTheme()">이 테마 마치고 다음으로 넘어가기 →</button>
@@ -299,6 +317,22 @@
         btn.textContent = '설렘 방 입장하기 ✨';
       }
     }
+    async function sendChat() {
+      if (!me || !currentRoomId) return;
+      const input = document.getElementById('chat-input');
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = '';
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ room_id: currentRoomId, user_id: me.id, text })
+      });
+      if (!res.ok) {
+        const data = await res.json();
+        alert(data.detail || '메시지 전송 실패');
+      }
+    }
 
     async function advanceTheme() {
       if (!currentRoomId) return;
@@ -394,7 +428,19 @@ function renderUserState(s) {
           dotsHtml += `<span class="${cls}"></span>`;
         }
         document.getElementById('theme-dots').innerHTML = dotsHtml;
-      }
+                const chatListEl = document.getElementById('chat-list');
+        const msgs = Array.isArray(s.messages) ? s.messages : new Array();
+        const prevCount = Number(chatListEl.dataset.count || '0');
+        chatListEl.innerHTML = msgs.length
+          ? msgs.map(m => {
+              const isMine = me && m.user_id === me.id;
+              return `<div class="chat-msg ${isMine ? 'mine' : 'other'}"><div class="chat-meta">${escapeHtml(m.display_name)} · ${escapeHtml(m.time || '')}</div><div>${escapeHtml(m.text)}</div></div>`;
+            }).join('')
+          : '<div style="text-align:center; color:#94a3b8; margin:auto; font-size:0.9rem;">첫 인사를 건네 대화를 시작해 보세요 💬</div>';
+        if (msgs.length !== prevCount) {
+          chatListEl.dataset.count = String(msgs.length);
+          chatListEl.scrollTop = chatListEl.scrollHeight;
+        }
 
       if (phase === 'confirm_next') {
         const myDecided = me && Object.prototype.hasOwnProperty.call(s.next_decisions || {}, me.id);
