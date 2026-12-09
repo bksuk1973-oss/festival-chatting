@@ -351,53 +351,71 @@
 ['step-lobby', 'step-themes', 'step-offline', 'step-result'].forEach(id => document.getElementById(id).classList.toggle('active', id === activeId));
 }
 function renderUserState(s) {
-if (!s) return;
-const phase = s.phase;
-const people = s.participants || [];
-if (me && phase === 'lobby' && !people.some(p => p.id === me.id)) { resetClientToLobby(); return; }
-const joined = Boolean(me);
-updateStepper(joined ? phase : 'lobby');
-document.getElementById('lobby-box').classList.toggle('hidden', joined);
-document.getElementById('waiting-box').classList.toggle('hidden', !joined || phase !== 'lobby');
-document.getElementById('themes-box').classList.toggle('hidden', !joined || phase !== 'themes');
-document.getElementById('confirm-next-box').classList.toggle('hidden', !joined || phase !== 'confirm_next');
-document.getElementById('offline-box').classList.toggle('hidden', !joined || phase !== 'offline_choice');
-document.getElementById('result-box').classList.toggle('hidden', !joined || (phase !== 'result' && phase !== 'finished'));
-document.getElementById('aborted-box').classList.toggle('hidden', !joined || phase !== 'aborted');
-const male = people.find(p => p.gender === 'M');
-const female = people.find(p => p.gender === 'F');
-document.getElementById('display-room-id').textContent = s.room_id || '-';
-document.getElementById('room-capacity-badge').textContent = ${people.length} / 2명 입장;
-if (me) document.getElementById('welcome-text').textContent = ${me.display_name}님, 방 #${s.room_id}에 입장하셨습니다.;
-document.getElementById('slot-male').classList.toggle('filled-m', Boolean(male));
-document.getElementById('slot-female').classList.toggle('filled-f', Boolean(female));
-document.getElementById('slot-male-name').textContent = male ? male.display_name : '남자 참가자 대기 중...';
-document.getElementById('slot-male-name').style.color = male ? '#0284c7' : '#64748b';
-document.getElementById('slot-female-name').textContent = female ? female.display_name : '여자 참가자 대기 중...';
-document.getElementById('slot-female-name').style.color = female ? '#db2777' : '#64748b';
-if (phase === 'themes') {
-const step = s.theme_step || 1;
-const total = s.total_theme_steps || 5;
-document.getElementById('theme-counter').textContent = ${step} / ${total};
-document.getElementById('theme-question').textContent = s.current_theme || '';
-let dotsHtml = '';
-for (let i = 1; i <= total; i++) {
-const cls = i < step ? 't-dot done' : (i === step ? 't-dot current' : 't-dot');
-dotsHtml += <span class="${cls}"></span>;
-}
-document.getElementById('theme-dots').innerHTML = dotsHtml;
-}
-if (phase === 'confirm_next') {
-const myDecided = me && Object.prototype.hasOwnProperty.call(s.next_decisions || {}, me.id);
-document.getElementById('confirm-buttons').classList.toggle('hidden', myDecided);
-document.getElementById('confirm-status-msg').textContent = myDecided ? '상대방의 선택을 기다리는 중입니다... ⏳' : '계속 대화할지, 방을 나갈지 선택해 주세요.';
-}
-if (phase === 'offline_choice') {
-const myChosen = me && Object.prototype.hasOwnProperty.call(s.offline_choices || {}, me.id);
-document.getElementById('offline-buttons').classList.toggle('hidden', myChosen);
-document.getElementById('offline-status-msg').textContent = myChosen ? '선택 완료! 상대방의 마음을 기다리는 중입니다... 💓' : '상대방과 오프라인에서 만나고 싶으신가요?';
-}
-if ((phase === 'result' || phase === 'finished') && s.result) {
-document.getElementById('final-result-card').innerHTML = escapeHtml(s.result.message || '');
-}
-}
+      if (!s) return;
+      const phase = s.phase;
+      const people = Array.isArray(s.participants) ? s.participants : [];
+      if (me && phase === 'lobby' && !people.some(p => p.id === me.id)) {
+        resetClientToLobby();
+        return;
+      }
+      const joined = Boolean(me);
+      updateStepper(joined ? phase : 'lobby');
+
+      document.getElementById('lobby-box').classList.toggle('hidden', joined);
+      document.getElementById('waiting-box').classList.toggle('hidden', !joined || phase !== 'lobby');
+      document.getElementById('themes-box').classList.toggle('hidden', !joined || phase !== 'themes');
+      document.getElementById('confirm-next-box').classList.toggle('hidden', !joined || phase !== 'confirm_next');
+      document.getElementById('offline-box').classList.toggle('hidden', !joined || phase !== 'offline_choice');
+      document.getElementById('result-box').classList.toggle('hidden', !joined || (phase !== 'result' && phase !== 'finished'));
+      document.getElementById('aborted-box').classList.toggle('hidden', !joined || phase !== 'aborted');
+
+      const male = people.find(p => p.gender === 'M');
+      const female = people.find(p => p.gender === 'F');
+      document.getElementById('display-room-id').textContent = s.room_id || '-';
+      document.getElementById('room-capacity-badge').textContent = `${people.length} / 2명 입장`;
+      if (me) {
+        document.getElementById('welcome-text').textContent = `${me.display_name}님, 방 #${s.room_id}에 입장하셨습니다.`;
+      }
+      document.getElementById('slot-male').classList.toggle('filled-m', Boolean(male));
+      document.getElementById('slot-female').classList.toggle('filled-f', Boolean(female));
+      document.getElementById('slot-male-name').textContent = male ? male.display_name : '남자 참가자 대기 중...';
+      document.getElementById('slot-male-name').style.color = male ? '#0284c7' : '#64748b';
+      document.getElementById('slot-female-name').textContent = female ? female.display_name : '여자 참가자 대기 중...';
+      document.getElementById('slot-female-name').style.color = female ? '#db2777' : '#64748b';
+
+      if (phase === 'themes') {
+        const step = s.theme_step || 1;
+        const total = s.total_theme_steps || 5;
+        document.getElementById('theme-counter').textContent = `${step} / ${total}`;
+        document.getElementById('theme-question').textContent = s.current_theme || '';
+        let dotsHtml = '';
+        for (let i = 1; i <= total; i++) {
+          const cls = i < step ? 't-dot done' : (i === step ? 't-dot current' : 't-dot');
+          dotsHtml += `<span class="${cls}"></span>`;
+        }
+        document.getElementById('theme-dots').innerHTML = dotsHtml;
+      }
+
+      if (phase === 'confirm_next') {
+        const myDecided = me && Object.prototype.hasOwnProperty.call(s.next_decisions || {}, me.id);
+        document.getElementById('confirm-buttons').classList.toggle('hidden', myDecided);
+        document.getElementById('confirm-status-msg').textContent = myDecided
+          ? '상대방의 선택을 기다리는 중입니다... ⏳'
+          : '계속 대화할지, 방을 나갈지 선택해 주세요.';
+      }
+
+      if (phase === 'offline_choice') {
+        const myChosen = me && Object.prototype.hasOwnProperty.call(s.offline_choices || {}, me.id);
+        document.getElementById('offline-buttons').classList.toggle('hidden', myChosen);
+        document.getElementById('offline-status-msg').textContent = myChosen
+          ? '선택 완료! 상대방의 마음을 기다리는 중입니다... 💓'
+          : '상대방과 오프라인에서 만나고 싶으신가요?';
+      }
+
+      if ((phase === 'result' || phase === 'finished') && s.result) {
+        document.getElementById('final-result-card').innerHTML = escapeHtml(s.result.message || '');
+      }
+    }
+  </script>
+</body>
+</html>
