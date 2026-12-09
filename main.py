@@ -1,3 +1,4 @@
+python
 import asyncio
 import json
 import os
@@ -15,7 +16,6 @@ BASE_DIR = Path(__file__).resolve().parent
 LOG_DIR = BASE_DIR / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-THEME_DURATION_SECONDS = 90  # 각 테마 1분 30초 (90초)
 TOTAL_THEMES = 5
 DEFAULT_THEMES = [
     "오늘 가장 설레었던 첫인상 포인트는?",
@@ -25,11 +25,11 @@ DEFAULT_THEMES = [
     "오늘 밤, 가장 마음이 끌리는 사람은 누구일까요?",
 ]
 
-app = FastAPI(title="Festival Blind Lounge")
+app = FastAPI(title="Festival Blind Lounge 1:1")
 
 
 class JoinRequest(BaseModel):
-    room_id: str = "main"
+    room_id: str
     nickname: str
     gender: str  # "M" or "F"
 
@@ -39,24 +39,30 @@ class ThemesRequest(BaseModel):
     themes: List[str]
 
 
-class VoteRequest(BaseModel):
-    room_id: str = "main"
-    voter_id: str
-    target_id: str
+class NextThemeDecisionRequest(BaseModel):
+    room_id: str
+    user_id: str
+    decision: str  # "stay" | "leave"
+
+
+class OfflineDecisionRequest(BaseModel):
+    room_id: str
+    user_id: str
+    want_offline: bool
 
 
 class RoomState:
     def __init__(self, room_id: str):
         self.room_id = room_id
-        self.phase: str = "lobby"  # "lobby" | "themes" | "voting" | "result" | "finished"
+        # "lobby" | "themes" | "confirm_next" | "offline_choice" | "result" | "aborted" | "finished"
+        self.phase: str = "lobby"
         self.participants: Dict[str, dict] = {}
         self.themes: List[str] = list(DEFAULT_THEMES)
         self.current_theme_index: int = 0
-        self.theme_remaining_sec: int = THEME_DURATION_SECONDS
-        self.votes: Dict[str, str] = {}
+        self.next_decisions: Dict[str, str] = {}  # user_id -> "stay" | "leave"
+        self.offline_choices: Dict[str, bool] = {}  # user_id -> True | False
         self.result_summary: Optional[dict] = None
         self.logs: List[dict] = []
-        self.timer_task: Optional[asyncio.Task] = None
 
     def format_display_name(self, nickname: str, gender: str) -> str:
         prefix = "[남]" if gender == "M" else "[여]"
@@ -76,31 +82,11 @@ class RoomState:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     def snapshot(self) -> dict:
-        edges = []
-        for voter_id, target_id in self.votes.items():
-            voter = self.participants.get(voter_id)
-            target = self.participants.get(target_id)
-            if voter and target:
-                mutual = (
-                    self.votes.get(target_id) == voter_id
-                    and voter["gender"] != target["gender"]
-                )
-                edges.append({
-                    "from_id": voter_id,
-                    "from_name": voter["display_name"],
-                    "from_gender": voter["gender"],
-                    "to_id": target_id,
-                    "to_name": target["display_name"],
-                    "to_gender": target["gender"],
-                    "mutual": mutual,
-                })
-
         current_theme = (
             self.themes[self.current_theme_index]
             if 0 <= self.current_theme_index < len(self.themes)
             else ""
         )
-
         return {
             "room_id": self.room_id,
             "phase": self.phase,
@@ -110,37 +96,51 @@ class RoomState:
             "current_theme_index": self.current_theme_index,
             "theme_step": self.current_theme_index + 1,
             "total_theme_steps": len(self.themes) if self.themes else TOTAL_THEMES,
-            "theme_remaining_sec": self.theme_remaining_sec,
-            "theme_duration_sec": THEME_DURATION_SECONDS,
-            "votes": self.votes,
-            "votes_count": len(self.votes),
-            "edges": edges,
+            "next_decisions": self.next_decisions,
+            "offline_choices": self.offline_choices,
             "result": self.result_summary,
         }
 
     def reset_to_initial(self):
-        if self.timer_task and not self.timer_task.done():
-            self.timer_task.cancel()
-        self.timer_task = None
         self.add_log("RESET", "방 상태가 초기 상태로 복귀되었습니다.")
         self.phase = "lobby"
         self.participants.clear()
         self.current_theme_index = 0
-        self.theme_remaining_sec = THEME_DURATION_SECONDS
-        self.votes.clear()
+        self.next_decisions.clear()
+        self.offline_choices.clear()
         self.result_summary = None
 
 
-rooms: Dict[str, RoomState] = {"main": RoomState("main")}
-connections: Dict[str, List[WebSocket]] = {"main": []}
+rooms: Dict[str, RoomState] = {}
+connections: Dict[str, List[WebSocket]] = {}
+admin_connections: List[WebSocket] = []
 
 
 def get_room(room_id: str) -> RoomState:
-    key = (room_id or "main").strip()
+    key = (room_id or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="방 번호를 입력해 주세요.")
     if key not in rooms:
         rooms[key] = RoomState(key)
         connections[key] = []
     return rooms[key]
+
+
+def all_rooms_snapshot() -> List[dict]:
+    return [r.snapshot() for r in rooms.values()]
+
+
+async def broadcast_admins():
+    payload = json.dumps({"type": "rooms_state", "data": all_rooms_snapshot()}, ensure_ascii=False)
+    dead: List[WebSocket] = []
+    for ws in list(admin_connections):
+        try:
+            await ws.send_text(payload)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        if ws in admin_connections:
+            admin_connections.remove(ws)
 
 
 async def broadcast(room: RoomState):
@@ -154,90 +154,29 @@ async def broadcast(room: RoomState):
     for ws in dead:
         if ws in connections.get(room.room_id, []):
             connections[room.room_id].remove(ws)
+    await broadcast_admins()
 
 
-async def run_themes_loop(room: RoomState):
-    """5개의 테마를 각각 90초(1분 30초)씩 순차 진행 후 투표 단계로 전환"""
-    try:
-        total = min(len(room.themes), TOTAL_THEMES)
-        if total == 0:
-            room.phase = "voting"
-            await broadcast(room)
-            return
+def compute_offline_results(room: RoomState) -> dict:
+    people = list(room.participants.values())
+    male = next((p for p in people if p["gender"] == "M"), None)
+    female = next((p for p in people if p["gender"] == "F"), None)
 
-        for idx in range(total):
-            room.phase = "themes"
-            room.current_theme_index = idx
-            room.theme_remaining_sec = THEME_DURATION_SECONDS
-            room.add_log("THEME_START", f"테마 {idx + 1}/{total} 시작: {room.themes[idx]}")
-            await broadcast(room)
-
-            while room.theme_remaining_sec > 0:
-                await asyncio.sleep(1)
-                room.theme_remaining_sec -= 1
-                if room.theme_remaining_sec % 5 == 0 or room.theme_remaining_sec <= 5:
-                    await broadcast(room)
-
-        room.phase = "voting"
-        room.add_log("PHASE_VOTING", "5개 테마 진행 종료, 이성 호감 투표 시작")
-        await broadcast(room)
-    except asyncio.CancelledError:
-        pass
-
-
-def compute_results(room: RoomState) -> dict:
-    """소개팅의 왕(남), 여왕(여), 그리고 이성 간 상호 호감 커플 집계"""
-    vote_counts: Dict[str, int] = {uid: 0 for uid in room.participants}
-    for _, target_id in room.votes.items():
-        if target_id in vote_counts:
-            vote_counts[target_id] += 1
-
-    male_candidates = sorted(
-        [{**p, "votes": vote_counts.get(p["id"], 0)} for p in room.participants.values() if p["gender"] == "M"],
-        key=lambda x: x["votes"],
-        reverse=True,
-    )
-    female_candidates = sorted(
-        [{**p, "votes": vote_counts.get(p["id"], 0)} for p in room.participants.values() if p["gender"] == "F"],
-        key=lambda x: x["votes"],
-        reverse=True,
-    )
-
-    kings = (
-        [c for c in male_candidates if c["votes"] == male_candidates[0]["votes"]]
-        if male_candidates and male_candidates[0]["votes"] > 0
-        else []
-    )
-    queens = (
-        [c for c in female_candidates if c["votes"] == female_candidates[0]["votes"]]
-        if female_candidates and female_candidates[0]["votes"] > 0
-        else []
-    )
-
-    couples = []
-    seen_pairs = set()
-    for a_id, b_id in room.votes.items():
-        if room.votes.get(b_id) == a_id and a_id != b_id:
-            p_a = room.participants.get(a_id)
-            p_b = room.participants.get(b_id)
-            if p_a and p_b and p_a["gender"] != p_b["gender"]:
-                pair_key = tuple(sorted([a_id, b_id]))
-                if pair_key not in seen_pairs:
-                    seen_pairs.add(pair_key)
-                    male_p = p_a if p_a["gender"] == "M" else p_b
-                    female_p = p_b if p_a["gender"] == "M" else p_a
-                    couples.append({
-                        "male": male_p,
-                        "female": female_p,
-                        "label": f"{male_p['display_name']} ♥ {female_p['display_name']}",
-                    })
+    male_want = room.offline_choices.get(male["id"], False) if male else False
+    female_want = room.offline_choices.get(female["id"], False) if female else False
+    matched = bool(male and female and male_want and female_want)
 
     return {
-        "kings": kings,
-        "queens": queens,
-        "couples": couples,
-        "male_ranking": male_candidates,
-        "female_ranking": female_candidates,
+        "matched": matched,
+        "male": male,
+        "female": female,
+        "male_want": male_want,
+        "female_want": female_want,
+        "message": (
+            f"💞 축하합니다! {male['display_name']}님과 {female['display_name']}님의 오프라인 만남이 성사되었습니다!"
+            if matched
+            else "아쉽게도 이번 라운드에서는 오프라인 만남이 성사되지 않았습니다."
+        ),
     }
 
 
@@ -247,12 +186,24 @@ async def join_room(req: JoinRequest):
         raise HTTPException(status_code=400, detail="성별은 'M' 또는 'F'여야 합니다.")
     if not req.nickname.strip():
         raise HTTPException(status_code=400, detail="닉네임을 입력해 주세요.")
+    if not req.room_id.strip():
+        raise HTTPException(status_code=400, detail="방 번호를 입력해 주세요.")
 
     room = get_room(req.room_id)
     if room.phase != "lobby":
         raise HTTPException(
             status_code=400,
-            detail="행사가 이미 시작되어 지금은 입장할 수 없습니다. 다음 라운드를 기다려 주세요."
+            detail="해당 방은 이미 진행 중이거나 종료되었습니다. 다른 방 번호를 입력해 주세요.",
+        )
+
+    if len(room.participants) >= 2:
+        raise HTTPException(status_code=400, detail="이 방은 이미 남녀 1:1 정원(2명)이 모두 찼습니다.")
+
+    if any(p["gender"] == req.gender for p in room.participants.values()):
+        gender_label = "남자" if req.gender == "M" else "여자"
+        raise HTTPException(
+            status_code=400,
+            detail=f"해당 방에는 이미 {gender_label} 참가자가 입장해 있습니다. 다른 방 번호를 이용해 주세요.",
         )
 
     user_id = str(uuid.uuid4())[:8]
@@ -265,14 +216,13 @@ async def join_room(req: JoinRequest):
         "display_name": display_name,
     }
     room.participants[user_id] = user
-    room.add_log("JOIN", f"{display_name} ({user_id}) 입장")
+    room.add_log("JOIN", f"[방 {room.room_id}] {display_name} ({user_id}) 입장")
     await broadcast(room)
     return {"user": user, "state": room.snapshot()}
 
 
 @app.post("/api/set-themes")
 async def set_themes(req: ThemesRequest):
-    """관리자가 입력한 5개의 슬라이드 테마 저장"""
     room = get_room(req.room_id)
     cleaned = [t.strip() for t in req.themes if t and t.strip()]
     if len(cleaned) != TOTAL_THEMES:
@@ -286,751 +236,1065 @@ async def set_themes(req: ThemesRequest):
 
 @app.post("/api/start-themes/{room_id}")
 async def start_themes(room_id: str):
-    """채팅 없이 5개 테마를 각 90초씩 순차 진행"""
     room = get_room(room_id)
     if len(room.themes) != TOTAL_THEMES:
         raise HTTPException(status_code=400, detail="먼저 5개의 테마를 저장해 주세요.")
-    if not room.participants:
-        raise HTTPException(status_code=400, detail="참가자가 한 명 이상 입장해야 테마를 시작할 수 있습니다.")
-    if room.timer_task and not room.timer_task.done():
-        room.timer_task.cancel()
-        try:
-            await room.timer_task
-        except asyncio.CancelledError:
-            pass
-    room.votes.clear()
+    if len(room.participants) < 2:
+        raise HTTPException(status_code=400, detail="남녀 각 1명(총 2명)이 모두 입장해야 시작할 수 있습니다.")
+
+    room.next_decisions.clear()
+    room.offline_choices.clear()
     room.result_summary = None
     room.current_theme_index = 0
-    room.theme_remaining_sec = THEME_DURATION_SECONDS
     room.phase = "themes"
-    room.add_log("THEMES_STARTED", "관리자가 5개 테마 진행을 시작했습니다.")
-    # 시작 버튼을 누른 즉시 모든 접속 화면에 테마 1을 표시합니다.
-    await broadcast(room)
-    room.timer_task = asyncio.create_task(run_themes_loop(room))
-    return {"ok": True, "state": room.snapshot()}
-
-
-@app.post("/api/vote")
-async def submit_vote(req: VoteRequest):
-    """이성 참가자 중 가장 호감 가는 상대 1명에게 투표"""
-    room = get_room(req.room_id)
-    voter = room.participants.get(req.voter_id)
-    target = room.participants.get(req.target_id)
-
-    if room.phase != "voting":
-        raise HTTPException(status_code=400, detail="현재는 투표 시간이 아닙니다.")
-    if not voter or not target:
-        raise HTTPException(status_code=404, detail="참가자 정보를 찾을 수 없습니다.")
-    if req.voter_id == req.target_id:
-        raise HTTPException(status_code=400, detail="본인에게는 투표할 수 없습니다.")
-    if voter["gender"] == target["gender"]:
-        raise HTTPException(status_code=400, detail="이성 참가자에게만 투표할 수 있습니다.")
-    if req.voter_id in room.votes:
-        raise HTTPException(status_code=400, detail="이미 투표를 완료했습니다.")
-
-    room.votes[req.voter_id] = req.target_id
-    room.add_log("VOTE", f"{voter['display_name']} -> {target['display_name']} 투표")
-
-    eligible_voters = sum(
-        1 for p in room.participants.values()
-        if any(q["gender"] != p["gender"] for q in room.participants.values())
-    )
-    if len(room.votes) >= eligible_voters:
-        room.result_summary = compute_results(room)
-        room.phase = "result"
-        room.add_log("RESULT", "왕/여왕 및 상호 이성 커플 집계 완료")
-
+    room.add_log("THEMES_STARTED", "1:1 테마 진행 시작 (테마 1)")
     await broadcast(room)
     return {"ok": True, "state": room.snapshot()}
 
 
-@app.post("/api/finalize-vote/{room_id}")
-async def finalize_vote(room_id: str):
-    """투표 마감 및 왕·여왕·커플 결과 공개"""
+@app.post("/api/advance-theme/{room_id}")
+async def advance_theme(room_id: str):
+    """시간 조작 없이 임의로 현재 테마를 마치고 '방 나가기 여부 확인' 단계로 전환"""
     room = get_room(room_id)
-    room.result_summary = compute_results(room)
-    room.phase = "result"
-    room.add_log("RESULT", "관리자 마감으로 왕/여왕 및 커플 집계 완료")
+    if room.phase != "themes":
+        raise HTTPException(status_code=400, detail="현재 테마 진행 중이 아닙니다.")
+
+    room.next_decisions.clear()
+    room.phase = "confirm_next"
+    room.add_log("CONFIRM_NEXT", f"테마 {room.current_theme_index + 1} 종료 후 계속 진행 여부 확인")
     await broadcast(room)
-    return {"ok": True, "result": room.result_summary, "state": room.snapshot()}
+    return {"ok": True, "state": room.snapshot()}
 
 
+@app.post("/api/next-decision")
+async def submit_next_decision(req: NextThemeDecisionRequest):
+    """테마를 넘길 때마다 방을 나갈지 계속할지 선택. 한 명이라도 나가면 즉시 두 명 모두 퇴장 처리"""
+    room = get_room(req.room_id)
+    if room.phase != "confirm_next":
+        raise HTTPException(status_code=400, detail="현재는 진행 여부를 선택하는 단계가 아닙니다.")
+    if req.user_id not in room.participants:
+        raise HTTPException(status_code=404, detail="참가자 정보를 찾을 수 없습니다.")
+    if req.decision not in ("stay", "leave"):
+        raise HTTPException(status_code=400, detail="잘못된 선택입니다.")
+
+    user = room.participants[req.user_id]
+
+    if req.decision == "leave":
+        room.add_log("ROOM_ABORTED", f"{user['display_name']}님이 나가기를 선택하여 두 참가자 모두 퇴장 처리되었습니다.")
+        room.phase = "aborted"
+        await broadcast(room)
+        await asyncio.sleep(2.5)
+        room.reset_to_initial()
+        await broadcast(room)
+        return {"ok": True, "aborted": True, "state": room.snapshot()}
+
+    room.next_decisions[req.user_id] = "stay"
+    room.add_log("DECISION_STAY", f"{user['display_name']}님이 다음 단계 진행을 선택했습니다.")
+
+    if len(room.next_decisions) >= len(room.participants):
+        if room.current_theme_index + 1 < len(room.themes):
+            room.current_theme_index += 1
+            room.next_decisions.clear()
+            room.phase = "themes"
+코드를 사용할 때는 주의가 필요합니다.
+room.add_log("THEME_NEXT", f"테마 {room.current_theme_index + 1} 시작")
+else:
+room.next_decisions.clear()
+room.offline_choices.clear()
+room.phase = "offline_choice"
+room.add_log("PHASE_OFFLINE", "5개 테마 종료, 오프라인 만남 희망 여부 선택 시작")
+await broadcast(room)
+return {"ok": True, "aborted": False, "state": room.snapshot()}
+@app.post("/api/offline-choice")
+async def submit_offline_choice(req: OfflineDecisionRequest):
+"""마지막 단계: 오프라인 만남 희망 여부 선택"""
+room = get_room(req.room_id)
+if room.phase != "offline_choice":
+raise HTTPException(status_code=400, detail="현재는 오프라인 만남 선택 시간이 아닙니다.")
+if req.user_id not in room.participants:
+raise HTTPException(status_code=404, detail="참가자 정보를 찾을 수 없습니다.")
+if req.user_id in room.offline_choices:
+raise HTTPException(status_code=400, detail="이미 선택을 완료했습니다.")
+user = room.participants[req.user_id]
+room.offline_choices[req.user_id] = req.want_offline
+choice_text = "오프라인 만남 원함" if req.want_offline else "원하지 않음"
+room.add_log("OFFLINE_CHOICE", f"{user['display_name']} -> {choice_text}")
+if len(room.offline_choices) >= len(room.participants):
+room.result_summary = compute_offline_results(room)
+room.phase = "result"
+room.add_log("RESULT", "오프라인 만남 최종 결과 집계 완료")
+await broadcast(room)
+return {"ok": True, "state": room.snapshot()}
 @app.post("/api/finish/{room_id}")
 async def finish_and_reset(room_id: str):
-    """호감 관계 도식화 확인 후 앱 마무리 및 초기 상태 복귀"""
-    room = get_room(room_id)
-    room.add_log("APP_FINISHED", "최종 결과 및 호감 관계도 확인 후 앱 마무리 및 초기 상태 복귀")
-    room.reset_to_initial()
-    room.phase = "finished"
-    await broadcast(room)
-    await asyncio.sleep(2.5)
-    room.phase = "lobby"
-    await broadcast(room)
-    return {"ok": True, "state": room.snapshot()}
-
-
-@app.post("/api/reset/{room_id}")
-async def reset_room(room_id: str):
-    """초기 상태로 복귀"""
-    room = get_room(room_id)
-    room.reset_to_initial()
-    await broadcast(room)
-    return {"ok": True, "state": room.snapshot()}
-
-
-@app.get("/api/admin/logs/{room_id}")
-async def get_admin_logs(room_id: str):
-    room = get_room(room_id)
-    return {"room_id": room.room_id, "logs": room.logs, "state": room.snapshot()}
-
-
+room = get_room(room_id)
+room.add_log("APP_FINISHED", "최종 결과 확인 후 방 초기화")
+room.phase = "finished"
+await broadcast(room)
+await asyncio.sleep(2.0)
+room.reset_to_initial()
+await broadcast(room)
+return {"ok": True, "state": room.snapshot()}
 @app.get("/api/state/{room_id}")
 async def get_room_state(room_id: str):
-    """WebSocket가 끊겨도 사용자/관리자 화면이 최신 상태를 다시 가져오도록 합니다."""
-    room = get_room(room_id)
-    return {"state": room.snapshot()}
-
-
+room = get_room(room_id)
+return {"state": room.snapshot()}
+@app.get("/api/admin/rooms")
+async def get_all_rooms():
+return {"rooms": all_rooms_snapshot()}
+@app.websocket("/ws/admin")
+async def admin_websocket(websocket: WebSocket):
+await websocket.accept()
+admin_connections.append(websocket)
+await websocket.send_text(
+json.dumps({"type": "rooms_state", "data": all_rooms_snapshot()}, ensure_ascii=False)
+)
+try:
+while True:
+raw = await websocket.receive_text()
+try:
+msg = json.loads(raw)
+except json.JSONDecodeError:
+continue
+if msg.get("type") == "ping":
+await websocket.send_text(json.dumps({"type": "pong"}))
+except WebSocketDisconnect:
+if websocket in admin_connections:
+admin_connections.remove(websocket)
 @app.websocket("/ws/{room_id}")
 async def websocket_endpoint(websocket: WebSocket, room_id: str):
-    """관리자와 참가자 화면에 방 상태만 실시간 전달합니다. 채팅 메시지는 사용하지 않습니다."""
-    room = get_room(room_id)
-    await websocket.accept()
-    connections[room.room_id].append(websocket)
-    await websocket.send_text(
-        json.dumps({"type": "state", "data": room.snapshot()}, ensure_ascii=False)
-    )
-    try:
-        while True:
-            # 클라이언트 연결을 유지하기 위한 ping만 처리합니다.
-            raw = await websocket.receive_text()
-            try:
-                msg = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if msg.get("type") == "ping":
-                await websocket.send_text(json.dumps({"type": "pong"}))
-    except WebSocketDisconnect:
-        if websocket in connections.get(room.room_id, []):
-            connections[room.room_id].remove(websocket)
+room = get_room(room_id)
+await websocket.accept()
+connections[room.room_id].append(websocket)
+await websocket.send_text(
+json.dumps({"type": "state", "data": room.snapshot()}, ensure_ascii=False)
+)
+try:
+while True:
+raw = await websocket.receive_text()
+try:
+msg = json.loads(raw)
+except json.JSONDecodeError:
+continue
+if msg.get("type") == "ping":
+await websocket.send_text(json.dumps({"type": "pong"}))
+except WebSocketDisconnect:
+if websocket in connections.get(room.room_id, []):
+connections[room.room_id].remove(websocket)
+USER_HTML = r"""
 
 
-USER_HTML = r"""<!DOCTYPE html>
-<html lang="ko">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>마법의 축제 블라인드 라운지</title>
-  <style>
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; min-height: 100vh; font-family: "Pretendard", "Noto Sans KR", sans-serif;
-      color: #f8f6ff; background:
-        radial-gradient(circle at 20% 20%, rgba(255,110,199,.28), transparent 45%),
-        radial-gradient(circle at 80% 15%, rgba(123,97,255,.35), transparent 50%),
-        radial-gradient(circle at 50% 85%, rgba(72,229,255,.22), transparent 55%),
-        linear-gradient(160deg,#0b071d 0%,#190d38 48%,#09152b 100%);
-      overflow-x: hidden;
-    }
-    .magic-sky { position:fixed; inset:0; pointer-events:none; z-index:0; overflow:hidden; }
-    .magic-orb { position:absolute; border-radius:50%; filter:blur(48px); opacity:.45; animation:floatOrb 9s ease-in-out infinite alternate; }
-    .orb-1 { width:280px; height:280px; background:#ff6ec7; top:8%; left:10%; }
-    .orb-2 { width:340px; height:340px; background:#7b61ff; bottom:10%; right:8%; animation-delay:-3s; }
-    .orb-3 { width:220px; height:220px; background:#67e8f9; top:52%; left:55%; animation-delay:-5s; }
-    .floating-heart { position:absolute; bottom:-40px; color:rgba(255,158,216,.78); text-shadow:0 0 14px rgba(255,110,199,.85); animation:riseHeart linear infinite; }
-    @keyframes floatOrb { from { transform:translate(0,0) scale(1); } to { transform:translate(24px,-28px) scale(1.12); } }
-    @keyframes riseHeart { 0% { transform:translateY(0) scale(.85); opacity:0; } 15% {opacity:.85;} 100% {transform:translateY(-110vh) translateX(28px) scale(1.15); opacity:0;} }
-    @keyframes cuteBob { 0%,100% {transform:translateY(0);} 50% {transform:translateY(-6px);} }
-    .container { position:relative; z-index:1; max-width:800px; margin:36px auto; padding:0 18px 48px; }
-    .hero-title { text-align:center; margin-bottom:24px; }
-    .hero-title h1 { margin:0; font-size:2rem; text-shadow:0 0 24px rgba(196,148,255,.65); }
-    .hero-title p { margin:8px 0 0; color:#d9d0ff; }
-    .glass-card { background:rgba(22,16,48,.72); backdrop-filter:blur(14px); border:1px solid rgba(255,255,255,.2); border-radius:24px; padding:24px; margin-bottom:18px; box-shadow:0 16px 40px rgba(4,2,16,.48); }
-    .glass-card h2 { margin-top:0; font-size:1.25rem; color:#ffe6fa; }
-    .row-controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
-    input,select { padding:11px 14px; border-radius:14px; border:1px solid rgba(255,255,255,.25); background:rgba(12,9,28,.75); color:#fff; font-size:.98rem; }
-    button { padding:11px 18px; border-radius:14px; border:1px solid rgba(255,200,240,.45); background:linear-gradient(135deg,rgba(255,110,199,.45),rgba(123,97,255,.55)); color:#fff; font-weight:700; cursor:pointer; }
-    button:disabled { opacity:.55; cursor:not-allowed; }
-    .badge { display:inline-block; padding:7px 13px; margin:5px 6px 0 0; border-radius:999px; background:rgba(255,255,255,.14); border:1px solid rgba(255,255,255,.22); font-size:.92rem; }
-    .status-banner { padding:16px; border-radius:18px; background:rgba(80,220,170,.13); border:1px solid rgba(130,255,210,.38); margin-bottom:14px; }
-    .status-title { font-size:1.1rem; font-weight:800; color:#c9ffe9; }
-    .muted { color:#d9d0ff; }
-    .cute-theme-stage { background:linear-gradient(145deg,rgba(255,166,224,.22),rgba(173,150,255,.22)); border:2px dashed rgba(255,210,242,.65); border-radius:28px; padding:34px 24px; text-align:center; animation:cuteBob 3.2s ease-in-out infinite; }
-    .cute-chip-row { display:flex; justify-content:center; flex-wrap:wrap; gap:8px; margin-bottom:16px; }
-    .cute-pill { display:inline-flex; padding:6px 14px; border-radius:999px; background:rgba(255,228,247,.22); border:1px solid rgba(255,228,247,.55); color:#fff2fc; font-size:.9rem; font-weight:700; }
-    .cute-theme-text { margin:12px auto 0; max-width:620px; font-size:1.45rem; line-height:1.5; font-weight:700; color:#fff; text-shadow:0 2px 16px rgba(255,130,210,.55); }
-    .cute-subnote { margin-top:14px; font-size:.9rem; color:#f3e4ff; }
-    .vote-grid { display:flex; flex-wrap:wrap; gap:10px; margin-top:12px; }
-    svg.graph-svg { width:100%; height:320px; display:block; margin-top:14px; background:rgba(8,6,22,.72); border-radius:14px; border:1px solid rgba(255,255,255,.16); }
-    .hidden { display:none !important; }
-    @media(max-width:560px) { .hero-title h1 {font-size:1.55rem;} .glass-card {padding:18px;} .cute-theme-text {font-size:1.2rem;} }
-  </style>
-</head>
-<body>
-  <div class="magic-sky" aria-hidden="true">
-    <div class="magic-orb orb-1"></div><div class="magic-orb orb-2"></div><div class="magic-orb orb-3"></div>
-    <span class="floating-heart" style="left:8%;font-size:20px;animation-duration:11s;">♥</span>
-    <span class="floating-heart" style="left:21%;font-size:28px;animation-duration:14s;animation-delay:-4s;">♡</span>
-    <span class="floating-heart" style="left:53%;font-size:26px;animation-duration:13s;animation-delay:-7s;">♥</span>
-    <span class="floating-heart" style="left:84%;font-size:30px;animation-duration:15s;animation-delay:-9s;">♥</span>
-  </div>
 
-  <main class="container">
-    <header class="hero-title">
-      <h1>✨ 마법의 축제 블라인드 라운지 ✨</h1>
-      <p>입장 후 관리자 안내에 따라 5개의 테마와 호감 투표에 참여해 주세요.</p>
-    </header>
 
-    <section id="lobby-box" class="glass-card">
-      <h2>1. 입장하기</h2>
-      <div class="row-controls">
-        <input id="nickname" maxlength="20" placeholder="닉네임 입력" autocomplete="nickname" />
-        <select id="gender"><option value="M">남자</option><option value="F">여자</option></select>
-        <button id="join-button" onclick="joinRoom()">방 입장하기</button>
-      </div>
-      <p id="join-error" class="muted" role="alert"></p>
-    </section>
+설렘 블라인드 라운지 · 1:1
 
-    <section id="waiting-box" class="glass-card hidden">
-      <div class="status-banner">
-        <div class="status-title">✓ 입장이 완료되었습니다!</div>
-        <p id="welcome-text" style="margin:7px 0 0;">관리자가 테마를 시작할 때까지 잠시 기다려 주세요.</p>
-      </div>
-      <h2>현재 입장한 참가자 <span id="participant-count">0명</span></h2>
-      <div id="participants-list"><span class="muted">아직 참가자가 없습니다.</span></div>
-      <p id="waiting-status" class="muted" style="margin-bottom:0;">행사 시작을 기다리는 중입니다.</p>
-    </section>
+:root {
+--sky-light: #e0f4ff;
+--sky-mid: #bae6fd;
+--sky-accent: #38bdf8;
+--pink-light: #ffe4f1;
+--pink-mid: #fbcfe8;
+--pink-accent: #f472b6;
+--text-main: #2b2d42;
+--text-sub: #5c637a;
+--glass-bg: rgba(255, 255, 255, 0.78);
+--glass-border: rgba(255, 255, 255, 0.92);
+}
+* { box-sizing: border-box; }
+body {
+margin: 0;
+min-height: 100vh;
+font-family: "Pretendard", -apple-system, BlinkMacSystemFont, "Noto Sans KR", sans-serif;
+color: var(--text-main);
+background:
+radial-gradient(circle at 12% 18%, rgba(251, 207, 232, 0.85) 0%, transparent 45%),
+radial-gradient(circle at 88% 15%, rgba(186, 230, 253, 0.9) 0%, transparent 48%),
+radial-gradient(circle at 50% 90%, rgba(253, 230, 243, 0.8) 0%, transparent 55%),
+linear-gradient(135deg, #f0f9ff 0%, #fff1f7 52%, #e8f6ff 100%);
+overflow-x: hidden;
+}
+/* 웹 인터랙티브 배경 오브제 */
+.ambient-layer {
+position: fixed;
+inset: 0;
+pointer-events: none;
+z-index: 0;
+overflow: hidden;
+}
+.glow-blob {
+position: absolute;
+border-radius: 50%;
+filter: blur(55px);
+opacity: 0.65;
+animation: drift 10s ease-in-out infinite alternate;
+}
+.blob-sky { width: 340px; height: 340px; background: #7dd3fc; top: -60px; right: -40px; }
+.blob-pink { width: 360px; height: 360px; background: #f9a8d4; bottom: -70px; left: -50px; animation-delay: -4s; }
+.float-particle {
+position: absolute;
+bottom: -30px;
+font-size: 18px;
+opacity: 0;
+animation: floatUp linear infinite;
+}
+@keyframes drift {
+from { transform: translate(0, 0) scale(1); }
+to { transform: translate(-25px, 25px) scale(1.08); }
+}
+@keyframes floatUp {
+0% { transform: translateY(0) scale(0.8); opacity: 0; }
+20% { opacity: 0.7; }
+100% { transform: translateY(-105vh) translateX(20px) scale(1.15); opacity: 0; }
+}
+@keyframes popIn {
+from { opacity: 0; transform: translateY(14px) scale(0.98); }
+to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.app-shell {
+position: relative;
+z-index: 1;
+max-width: 720px;
+margin: 0 auto;
+padding: 32px 18px 60px;
+}
+/* 상단 헤더 & 인터랙티브 프로그레스 스텝퍼 */
+.brand-header {
+text-align: center;
+margin-bottom: 24px;
+}
+.brand-pill {
+display: inline-flex;
+align-items: center;
+gap: 6px;
+padding: 6px 14px;
+border-radius: 999px;
+background: linear-gradient(90deg, rgba(186,230,253,0.75), rgba(251,207,232,0.75));
+border: 1px solid #fff;
+font-size: 0.85rem;
+font-weight: 700;
+color: #4a5568;
+box-shadow: 0 4px 14px rgba(244, 114, 182, 0.12);
+}
+.brand-header h1 {
+margin: 12px 0 6px;
+font-size: 1.95rem;
+font-weight: 800;
+background: linear-gradient(120deg, #0284c7, #ec4899);
+-webkit-background-clip: text;
+-webkit-text-fill-color: transparent;
+letter-spacing: -0.02em;
+}
+.brand-header p {
+margin: 0;
+color: var(--text-sub);
+font-size: 0.96rem;
+}
+.stepper-bar {
+display: flex;
+justify-content: space-between;
+align-items: center;
+background: var(--glass-bg);
+backdrop-filter: blur(16px);
+border: 1px solid var(--glass-border);
+border-radius: 999px;
+padding: 8px 14px;
+margin-bottom: 22px;
+box-shadow: 0 8px 24px rgba(148, 163, 184, 0.12);
+}
+.step-item {
+flex: 1;
+text-align: center;
+font-size: 0.82rem;
+font-weight: 700;
+color: #94a3b8;
+padding: 6px 4px;
+border-radius: 999px;
+transition: all 0.3s ease;
+}
+.step-item.active {
+background: linear-gradient(135deg, #38bdf8, #f472b6);
+color: #fff;
+box-shadow: 0 4px 12px rgba(244, 114, 182, 0.3);
+}
+/* 모던 글래스 카드 (종이 질감 배제, 입체적 광택과 블러 강조) */
+.modern-panel {
+background: var(--glass-bg);
+backdrop-filter: blur(20px);
+-webkit-backdrop-filter: blur(20px);
+border: 1.5px solid var(--glass-border);
+border-radius: 28px;
+padding: 28px;
+margin-bottom: 18px;
+box-shadow:
+0 20px 45px rgba(56, 189, 248, 0.1),
+0 8px 20px rgba(244, 114, 182, 0.08);
+animation: popIn 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.modern-panel h2 {
+margin: 0 0 16px;
+font-size: 1.25rem;
+font-weight: 800;
+color: #1e293b;
+display: flex;
+align-items: center;
+gap: 8px;
+}
+.form-grid {
+display: grid;
+grid-template-columns: 1fr 1fr;
+gap: 12px;
+}
+.form-full { grid-column: 1 / -1; }
+.field-label {
+display: block;
+font-size: 0.85rem;
+font-weight: 700;
+color: #475569;
+margin-bottom: 6px;
+}
+input, select {
+width: 100%;
+padding: 13px 16px;
+border-radius: 16px;
+border: 1.5px solid #e2e8f0;
+background: rgba(255, 255, 255, 0.9);
+color: var(--text-main);
+font-size: 1rem;
+font-weight: 600;
+transition: all 0.2s ease;
+outline: none;
+}
+input:focus, select:focus {
+border-color: #f472b6;
+box-shadow: 0 0 0 4px rgba(244, 114, 182, 0.16);
+}
+/* 인터랙티브 버튼 */
+.btn-primary {
+width: 100%;
+padding: 14px 20px;
+border-radius: 18px;
+border: none;
+background: linear-gradient(135deg, #38bdf8 0%, #f472b6 100%);
+color: #fff;
+font-size: 1.02rem;
+font-weight: 800;
+cursor: pointer;
+box-shadow: 0 10px 24px rgba(244, 114, 182, 0.32);
+transition: transform 0.18s ease, box-shadow 0.18s ease, opacity 0.18s ease;
+}
+.btn-primary:hover:not(:disabled) {
+transform: translateY(-2px);
+box-shadow: 0 14px 28px rgba(56, 189, 248, 0.36);
+}
+.btn-primary:active:not(:disabled) { transform: translateY(0); }
+.btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn-sky {
+padding: 14px 20px;
+border-radius: 18px;
+border: none;
+background: linear-gradient(135deg, #38bdf8, #0284c7);
+color: #fff;
+font-size: 1rem;
+font-weight: 800;
+cursor: pointer;
+box-shadow: 0 8px 20px rgba(56, 189, 248, 0.3);
+transition: transform 0.18s ease;
+}
+.btn-pink {
+padding: 14px 20px;
+border-radius: 18px;
+border: none;
+background: linear-gradient(135deg, #f472b6, #db2777);
+color: #fff;
+font-size: 1rem;
+font-weight: 800;
+cursor: pointer;
+box-shadow: 0 8px 20px rgba(244, 114, 182, 0.3);
+transition: transform 0.18s ease;
+}
+.btn-soft {
+padding: 14px 20px;
+border-radius: 18px;
+border: 1.5px solid #cbd5e1;
+background: rgba(255, 255, 255, 0.85);
+color: #475569;
+font-size: 1rem;
+font-weight: 700;
+cursor: pointer;
+transition: all 0.18s ease;
+}
+.btn-sky:hover, .btn-pink:hover, .btn-soft:hover { transform: translateY(-2px); }
+/* 1:1 매칭 슬롯 시각화 */
+.duo-slots {
+display: grid;
+grid-template-columns: 1fr auto 1fr;
+align-items: center;
+gap: 12px;
+margin: 18px 0;
+}
+.slot-card {
+padding: 18px 14px;
+border-radius: 22px;
+text-align: center;
+border: 1.5px dashed #cbd5e1;
+background: rgba(255, 255, 255, 0.65);
+transition: all 0.3s ease;
+}
+.slot-card.filled-m {
+border: 1.5px solid #7dd3fc;
+background: linear-gradient(145deg, #e0f2fe, #f0f9ff);
+}
+.slot-card.filled-f {
+border: 1.5px solid #f9a8d4;
+background: linear-gradient(145deg, #fce7f3, #fff1f2);
+}
+.slot-avatar {
+width: 48px;
+height: 48px;
+margin: 0 auto 8px;
+border-radius: 50%;
+display: flex;
+align-items: center;
+justify-content: center;
+font-size: 1.4rem;
+background: #fff;
+box-shadow: 0 4px 12px rgba(0, 0, 0, 0.06);
+}
+.heart-connector {
+font-size: 1.5rem;
+color: #f472b6;
+animation: pulseHeart 1.6s infinite;
+}
+@keyframes pulseHeart {
+0%, 100% { transform: scale(1); }
+50% { transform: scale(1.22); }
+}
+/* 테마 스테이지 */
+.theme-stage {
+background: linear-gradient(135deg, rgba(224,242,254,0.85), rgba(252,231,243,0.85));
+border: 1.5px solid #fff;
+border-radius: 26px;
+padding: 32px 22px;
+text-align: center;
+box-shadow: inset 0 0 24px rgba(255, 255, 255, 0.8);
+}
+.theme-progress-dots {
+display: flex;
+justify-content: center;
+gap: 8px;
+margin-bottom: 18px;
+}
+.t-dot {
+width: 28px;
+height: 8px;
+border-radius: 999px;
+background: rgba(148, 163, 184, 0.3);
+transition: all 0.3s ease;
+}
+.t-dot.done { background: #7dd3fc; }
+.t-dot.current {
+width: 44px;
+background: linear-gradient(90deg, #38bdf8, #f472b6);
+}
+.theme-question-title {
+font-size: 1.42rem;
+font-weight: 800;
+line-height: 1.5;
+color: #1e293b;
+margin: 10px 0 22px;
+word-break: keep-all;
+}
+.choice-row {
+display: grid;
+grid-template-columns: 1fr 1fr;
+gap: 12px;
+margin-top: 16px;
+}
+.error-msg {
+color: #e11d48;
+font-size: 0.9rem;
+font-weight: 700;
+margin-top: 10px;
+min-height: 20px;
+}
+.info-pill {
+display: inline-block;
+padding: 6px 14px;
+border-radius: 999px;
+background: #fff;
+color: #0284c7;
+font-weight: 700;
+font-size: 0.88rem;
+box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+}
+.hidden { display: none !important; }
+@media (max-width: 540px) {
+.form-grid, .choice-row { grid-template-columns: 1fr; }
+.duo-slots { grid-template-columns: 1fr; }
+.heart-connector { transform: rotate(90deg); }
+}
 
-    <section id="themes-box" class="glass-card hidden">
-      <div class="cute-theme-stage">
-        <div class="cute-chip-row"><span class="cute-pill">🎀 테마 <span id="theme-counter">1 / 5</span></span></div>
-        <div id="theme-question" class="cute-theme-text">테마를 불러오는 중이에요...</div>
-        <div class="cute-subnote">🌸 다음 테마가 시작될 때까지 함께 참여해 주세요 🌸</div>
-        <div id="theme-timer" style="font-size:1.1rem;font-weight:800;margin-top:16px;">남은 시간 01:30</div>
-      </div>
-    </section>
 
-    <section id="voting-box" class="glass-card hidden">
-      <h2>3. 가장 호감 가는 이성에게 투표</h2>
-      <div id="opposite-list" class="vote-grid"></div>
-    </section>
 
-    <section id="result-box" class="glass-card hidden">
-      <h2>4. 소개팅의 왕 · 여왕 · 커플 & 호감 관계도</h2>
-      <div id="king-queen-result"></div>
-      <svg id="user-graph" class="graph-svg" viewBox="0 0 760 320"></svg>
-      <div style="margin-top:16px;"><button onclick="finishFromUser()">확인</button></div>
-    </section>
 
-    <section id="finished-box" class="glass-card hidden" style="text-align:center;">
-      <h2>✨ 오늘의 축제가 마무리되었습니다 ✨</h2>
-      <p>참여해 주셔서 감사합니다.</p>
-    </section>
-  </main>
 
-  <script>
-    let me = null;
-    let latestState = null;
-    let ws = null;
-    let reconnectTimer = null;
-    let wsPingTimer = null;
 
-    function connectSocket() {
-      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-      ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/main`);
-      function escapeHtml(value) {
-      return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-    }
+🩵
+🩷
+✨
+💞
+🩵 하늘빛 설렘 · 핑크빛 두근거림 🩷
+1:1 블라인드 설렘 라운지
+배정받은 방 번호를 입력하고, 단둘만의 5가지 테마 여행을 시작해 보세요.
+1. 1:1 입장
+2. 테마 토크
+3. 만남 선택
+4. 최종 매칭
+🚪 1:1 전용 방 입장하기
 
-    ws.onmessage = (ev) => {
-        let msg;
-        try { msg = JSON.parse(ev.data); } catch (_) { return; }
-        if (msg.type !== 'state') return;
-        latestState = msg.data;
-        renderUserState(latestState);
-      };
-      ws.onclose = () => {
-        clearInterval(wsPingTimer);
-        clearTimeout(reconnectTimer);
-        reconnectTimer = setTimeout(connectSocket, 2500);
-      };
-    }
-    connectSocket();
+방 번호
+성별 (방당 남1 · 여1)
+남자 🩵
+여자 🩷
 
-    // WebSocket 수신이 누락되거나 재연결 중이어도 참가자/테마 상태를 2초마다 보정합니다.
-    async function refreshUserState() {
-      try {
-        const res = await fetch('/api/state/main', {cache: 'no-store'});
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data.state) {
-          latestState = data.state;
-          renderUserState(latestState);
-        }
-      } catch (_) { /* 일시적인 네트워크 오류는 다음 주기에 재시도 */ }
-    }
-    setInterval(refreshUserState, 2000);
-    refreshUserState();
 
-    async function joinRoom() {
-      const button = document.getElementById('join-button');
-      const nickname = document.getElementById('nickname').value.trim();
-      const gender = document.getElementById('gender').value;
-      const errorBox = document.getElementById('join-error');
-      errorBox.textContent = '';
-      if (!nickname) { errorBox.textContent = '닉네임을 입력해 주세요.'; return; }
-      button.disabled = true;
-      button.textContent = '입장 중...';
-      try {
-        const res = await fetch('/api/join', {
-          method: 'POST', headers: {'Content-Type':'application/json'},
-          body: JSON.stringify({room_id:'main', nickname, gender})
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || '입장 중 오류가 발생했습니다.');
-        me = data.user;
-        latestState = data.state;
-        renderUserState(latestState);
-      } catch (err) {
-        errorBox.textContent = err.message || '서버에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.';
-      } finally {
-        button.disabled = false;
-        button.textContent = '방 입장하기';
-      }
-    }
+내 닉네임
+설렘 방 입장하기 ✨
 
-    async function sendVote(targetId) {
-      if (!me) return alert('먼저 입장해 주세요.');
-      const res = await fetch('/api/vote', {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({room_id:'main',voter_id:me.id,target_id:targetId})
-      });
-      const data = await res.json();
-      if (!res.ok) alert(data.detail || '투표 중 오류가 발생했습니다.');
-      else if (data.state) renderUserState(data.state);
-    }
 
-    async function finishFromUser() {
-      await fetch('/api/finish/main', {method:'POST'});
-      me = null;
-      document.getElementById('lobby-box').classList.remove('hidden');
-      document.getElementById('waiting-box').classList.add('hidden');
-    }
+🎈 방 번호 #- 대기실
+0 / 2명 입장
+🩵
+남자 참가자 대기 중...
 
-    function renderGraph(svgEl, participants, edges) {
-      svgEl.innerHTML = '';
-      if (!participants.length) return;
-      const cx=380, cy=160, rx=240, ry=105, coords={};
-      participants.forEach((p,idx) => {
-        const a=(2*Math.PI*idx)/participants.length-Math.PI/2;
-        coords[p.id]={x:cx+rx*Math.cos(a),y:cy+ry*Math.sin(a),p};
-      });
-      const defs=document.createElementNS('http://www.w3.org/2000/svg','defs');
-      defs.innerHTML='<marker id="u-arrow-one" markerWidth="8" markerHeight="8" refX="18" refY="3" orient="auto"><path d="M0,0 L0,6 L8,3 z" fill="#b794f4"/></marker><marker id="u-arrow-mutual" markerWidth="8" markerHeight="8" refX="18" refY="3" orient="auto"><path d="M0,0 L0,6 L8,3 z" fill="#ff79c6"/></marker>';
-      svgEl.appendChild(defs);
-      edges.forEach(e => {
-        const a=coords[e.from_id], b=coords[e.to_id]; if(!a||!b)return;
-        const line=document.createElementNS('http://www.w3.org/2000/svg','line');
-        line.setAttribute('x1',a.x);line.setAttribute('y1',a.y);line.setAttribute('x2',b.x);line.setAttribute('y2',b.y);
-        line.setAttribute('stroke',e.mutual?'#ff79c6':'#b794f4');line.setAttribute('stroke-width',e.mutual?'3.2':'1.8');
-        line.setAttribute('stroke-dasharray',e.mutual?'none':'5,4');line.setAttribute('marker-end',e.mutual?'url(#u-arrow-mutual)':'url(#u-arrow-one)');svgEl.appendChild(line);
-      });
-      Object.values(coords).forEach(({x,y,p}) => {
-        const g=document.createElementNS('http://www.w3.org/2000/svg','g');
-        const c=document.createElementNS('http://www.w3.org/2000/svg','circle');
-        c.setAttribute('cx',x);c.setAttribute('cy',y);c.setAttribute('r','20');c.setAttribute('fill',p.gender==='M'?'#3b82f6':'#ec4899');c.setAttribute('stroke','#fff');c.setAttribute('stroke-width','2');
-        const t=document.createElementNS('http://www.w3.org/2000/svg','text');
-        t.setAttribute('x',x);t.setAttribute('y',y+34);t.setAttribute('text-anchor','middle');t.setAttribute('fill','#fff');t.setAttribute('font-size','12');t.textContent=p.display_name;
-        g.append(c,t);svgEl.appendChild(g);
-      });
-    }
+💞
 
-    function renderUserState(s) {
-      const phase=s.phase;
-      const joined=Boolean(me);
-      document.getElementById('lobby-box').classList.toggle('hidden',joined);
-      document.getElementById('waiting-box').classList.toggle('hidden',!joined || phase!=='lobby');
-      document.getElementById('themes-box').classList.toggle('hidden',!joined || phase!=='themes');
-      document.getElementById('voting-box').classList.toggle('hidden',!joined || phase!=='voting');
-      document.getElementById('result-box').classList.toggle('hidden',!joined || phase!=='result');
-      document.getElementById('finished-box').classList.toggle('hidden',phase!=='finished');
+🩷
+여자 참가자 대기 중...
 
-      const people=s.participants||[];
-      document.getElementById('participant-count').textContent=`${people.length}명`;
-      document.getElementById('participants-list').innerHTML=people.length
-        ? people.map(p=>`<span class="badge">${escapeHtml(p.display_name)}</span>`).join('')
-        : '<span class="muted">아직 참가자가 없습니다.</span>';
-      if(me) document.getElementById('welcome-text').textContent=`${me.display_name}님, 입장이 확인되었습니다. 관리자 화면에도 참가자 정보가 표시됩니다.`;
-      const phaseText={lobby:'관리자가 테마를 시작할 때까지 기다려 주세요.',themes:'테마가 진행 중입니다.',voting:'호감 투표가 시작되었습니다.',result:'최종 결과가 공개되었습니다.',finished:'행사가 종료되었습니다.'};
-      document.getElementById('waiting-status').textContent=phaseText[phase]||'';
+남녀 1:1 입장이 완료되면 관리자가 첫 번째 테마를 열어드립니다.
+🎀 테마 1 / 5
+테마를 불러오는 중...
+상대방과 충분히 이야기를 나누셨다면, 아래 버튼을 눌러 다음 단계로 넘어가세요.
+이 테마 마치고 다음으로 넘어가기 →
+💬 잠깐! 다음 테마로 넘어가기 전 확인
+이 채팅방을 나가시겠습니까?
+한 분이라도 ‘방 나가기’를 선택하시면 즉시 두 분 모두 방에서 퇴장됩니다.
 
-      if(phase==='themes') {
-        document.getElementById('theme-counter').textContent=`${s.theme_step} / ${s.total_theme_steps}`;
-        document.getElementById('theme-question').textContent=s.current_theme||'';
-        const seconds=Math.max(0,Number(s.theme_remaining_sec)||0);
-        document.getElementById('theme-timer').textContent=`남은 시간 ${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`;
-      }
-      if(phase==='voting') {
-        const already=Object.prototype.hasOwnProperty.call(s.votes||{},me?.id||'');
-        const opposite=people.filter(p=>p.gender!==me?.gender);
-        document.getElementById('opposite-list').innerHTML=already
-          ? '<p>투표를 완료했습니다. 결과를 기다려 주세요.</p>'
-          : opposite.length
-            ? opposite.map(p=>`<button onclick="sendVote('${p.id}')">♥ ${escapeHtml(p.display_name)}에게 투표</button>`).join('')
-            : '<p>투표 가능한 이성 참가자가 없습니다.</p>';
-      }
-      if(phase==='result'&&s.result) {
-        const kings=s.result.kings.map(k=>escapeHtml(k.display_name)).join(', ')||'해당 없음';
-        const queens=s.result.queens.map(q=>escapeHtml(q.display_name)).join(', ')||'해당 없음';
-        const couples=s.result.couples.map(c=>escapeHtml(c.label)).join(', ')||'성사된 커플 없음';
-        document.getElementById('king-queen-result').innerHTML=`<p><strong>👑 소개팅의 왕:</strong> ${kings}</p><p><strong>👸 소개팅의 여왕:</strong> ${queens}</p><p><strong>💞 성사된 커플:</strong> ${couples}</p>`;
-        renderGraph(document.getElementById('user-graph'),people,s.edges||[]);
-      }
-    }
-    function escapeHtml(value) {
-      return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-    }
-  </script>
-</body>
-</html>
+두 분 모두 ‘계속 대화하기’를 선택하면 다음 단계로 이어집니다.
+선택을 기다리는 중입니다...
+
+
+계속 대화하기 💞
+방 나가기 🚪
+🌟 5가지 테마 완료 · 마지막 설렘 선택
+상대방과의 오프라인 만남을 원하시나요?
+투표 대신 두 분의 진심을 확인합니다.
+
+서로 ‘오프라인 만남을 원해요’를 선택하시면 최종 매칭이 성사됩니다!
+신중하게 마음을 선택해 주세요.
+
+
+오프라인 만남을 원해요 🩷
+원하지 않아요
+✨ 1:1 오프라인 만남 최종 결과 ✨
+
+확인 및 처음 화면으로
+🚪 채팅방이 종료되었습니다
+참가자 중 한 분이 방 나가기를 선택하여 두 분 모두 퇴장되었습니다.
+
+잠시 후 초기 입장 화면으로 돌아갑니다.
+let me = null;
+let currentRoomId = null;
+let latestState = null;
+let ws = null;
+let reconnectTimer = null;
+function escapeHtml(value) {
+return String(value).replace(/[&<>"']/g, ch => ({'&':'&','<':'<','>':'>','"':'"',"'":'''}[ch]));
+}
+function connectSocket(roomId) {
+if (!roomId) return;
+if (ws) {
+try { ws.close(); } catch () {}
+}
+ws = new WebSocket(${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/${encodeURIComponent(roomId)});
+ws.onmessage = (ev) => {
+let msg;
+try { msg = JSON.parse(ev.data); } catch () { return; }
+if (msg.type === 'state' && msg.data) {
+latestState = msg.data;
+renderUserState(latestState);
+}
+};
+ws.onclose = () => {
+clearTimeout(reconnectTimer);
+if (currentRoomId) {
+reconnectTimer = setTimeout(() => connectSocket(currentRoomId), 2000);
+}
+};
+}
+async function refreshUserState() {
+if (!currentRoomId) return;
+try {
+const res = await fetch(/api/state/${encodeURIComponent(currentRoomId)}, { cache: 'no-store' });
+if (!res.ok) return;
+const data = await res.json();
+if (data.state) {
+latestState = data.state;
+renderUserState(latestState);
+}
+} catch (_) {}
+}
+setInterval(refreshUserState, 2000);
+async function joinRoom() {
+const btn = document.getElementById('join-button');
+const roomId = document.getElementById('room-id-input').value.trim();
+const nickname = document.getElementById('nickname').value.trim();
+const gender = document.getElementById('gender').value;
+const errBox = document.getElementById('join-error');
+errBox.textContent = '';
+if (!roomId) { errBox.textContent = '방 번호를 입력해 주세요.'; return; }
+if (!nickname) { errBox.textContent = '닉네임을 입력해 주세요.'; return; }
+btn.disabled = true;
+btn.textContent = '입장 확인 중...';
+try {
+const res = await fetch('/api/join', {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ room_id: roomId, nickname, gender })
+});
+const data = await res.json();
+if (!res.ok) throw new Error(data.detail || '입장에 실패했습니다.');
+me = data.user;
+currentRoomId = roomId;
+latestState = data.state;
+connectSocket(currentRoomId);
+renderUserState(latestState);
+} catch (err) {
+errBox.textContent = err.message;
+} finally {
+btn.disabled = false;
+btn.textContent = '설렘 방 입장하기 ✨';
+}
+}
+async function advanceTheme() {
+if (!currentRoomId) return;
+const res = await fetch(/api/advance-theme/${encodeURIComponent(currentRoomId)}, { method: 'POST' });
+const data = await res.json();
+if (!res.ok) alert(data.detail || '다음 단계로 넘길 수 없습니다.');
+else if (data.state) renderUserState(data.state);
+}
+async function sendNextDecision(decision) {
+if (!me || !currentRoomId) return;
+const res = await fetch('/api/next-decision', {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ room_id: currentRoomId, user_id: me.id, decision })
+});
+const data = await res.json();
+if (!res.ok) alert(data.detail || '처리 중 오류가 발생했습니다.');
+else if (data.state) renderUserState(data.state);
+}
+async function sendOfflineChoice(wantOffline) {
+if (!me || !currentRoomId) return;
+const res = await fetch('/api/offline-choice', {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ room_id: currentRoomId, user_id: me.id, want_offline: wantOffline })
+});
+const data = await res.json();
+if (!res.ok) alert(data.detail || '선택 처리 중 오류가 발생했습니다.');
+else if (data.state) renderUserState(data.state);
+}
+async function finishFromUser() {
+if (currentRoomId) {
+await fetch(/api/finish/${encodeURIComponent(currentRoomId)}, { method: 'POST' });
+}
+resetClientToLobby();
+}
+function resetClientToLobby() {
+me = null;
+currentRoomId = null;
+latestState = null;
+if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+updateStepper('lobby');
+['lobby-box','waiting-box','themes-box','confirm-next-box','offline-box','result-box','aborted-box']
+.forEach(id => document.getElementById(id).classList.toggle('hidden', id !== 'lobby-box'));
+}
+function updateStepper(phase) {
+const map = {
+lobby: 'step-lobby',
+themes: 'step-themes',
+confirm_next: 'step-themes',
+offline_choice: 'step-offline',
+result: 'step-result',
+finished: 'step-result',
+aborted: 'step-lobby'
+};
+const activeId = map[phase] || 'step-lobby';
+['step-lobby', 'step-themes', 'step-offline', 'step-result'].forEach(id => {
+document.getElementById(id).classList.toggle('active', id === activeId);
+});
+}
+function renderUserState(s) {
+if (!s) return;
+const phase = s.phase;
+// 방이 리셋되어 내가 명단에 없으면 초기 화면으로 복귀
+if (me && phase === 'lobby' && !(s.participants || []).some(p => p.id === me.id)) {
+resetClientToLobby();
+return;
+}
+const joined = Boolean(me);
+updateStepper(joined ? phase : 'lobby');
+document.getElementById('lobby-box').classList.toggle('hidden', joined);
+document.getElementById('waiting-box').classList.toggle('hidden', !joined || phase !== 'lobby');
+document.getElementById('themes-box').classList.toggle('hidden', !joined || phase !== 'themes');
+document.getElementById('confirm-next-box').classList.toggle('hidden', !joined || phase !== 'confirm_next');
+document.getElementById('offline-box').classList.toggle('hidden', !joined || phase !== 'offline_choice');
+document.getElementById('result-box').classList.toggle('hidden', !joined || (phase !== 'result' && phase !== 'finished'));
+document.getElementById('aborted-box').classList.toggle('hidden', !joined || phase !== 'aborted');
+const people = s.participants || [];
+const male = people.find(p => p.gender === 'M');
+const female = people.find(p => p.gender === 'F');
+document.getElementById('display-room-id').textContent = s.room_id || '-';
+document.getElementById('room-capacity-badge').textContent = ${people.length} / 2명 입장;
+if (me) {
+document.getElementById('welcome-text').textContent = ${me.display_name}님, 방 #${s.room_id}에 입장하셨습니다.;
+}
+const maleSlot = document.getElementById('slot-male');
+const femaleSlot = document.getElementById('slot-female');
+maleSlot.classList.toggle('filled-m', Boolean(male));
+femaleSlot.classList.toggle('filled-f', Boolean(female));
+document.getElementById('slot-male-name').textContent = male ? male.display_name : '남자 참가자 대기 중...';
+document.getElementById('slot-male-name').style.color = male ? '#0284c7' : '#64748b';
+document.getElementById('slot-female-name').textContent = female ? female.display_name : '여자 참가자 대기 중...';
+document.getElementById('slot-female-name').style.color = female ? '#db2777' : '#64748b';
+if (phase === 'themes') {
+const step = s.theme_step || 1;
+const total = s.total_theme_steps || 5;
+document.getElementById('theme-counter').textContent = ${step} / ${total};
+document.getElementById('theme-question').textContent = s.current_theme || '';
+let dotsHtml = '';
+for (let i = 1; i <= total; i++) {
+const cls = i < step ? 't-dot done' : (i === step ? 't-dot current' : 't-dot');
+dotsHtml += <span class="${cls}"></span>;
+}
+document.getElementById('theme-dots').innerHTML = dotsHtml;
+}
+if (phase === 'confirm_next') {
+const myDecided = me && Object.prototype.hasOwnProperty.call(s.next_decisions || {}, me.id);
+document.getElementById('confirm-buttons').classList.toggle('hidden', myDecided);
+document.getElementById('confirm-status-msg').textContent = myDecided
+? '상대방의 선택을 기다리는 중입니다... ⏳'
+: '계속 대화할지, 방을 나갈지 선택해 주세요.';
+}
+if (phase === 'offline_choice') {
+const myChosen = me && Object.prototype.hasOwnProperty.call(s.offline_choices || {}, me.id);
+document.getElementById('offline-buttons').classList.toggle('hidden', myChosen);
+document.getElementById('offline-status-msg').textContent = myChosen
+? '선택 완료! 상대방의 마음을 기다리는 중입니다... 💓'
+: '상대방과 오프라인에서 만나고 싶으신가요?';
+}
+if ((phase === 'result' || phase === 'finished') && s.result) {
+document.getElementById('final-result-card').innerHTML = escapeHtml(s.result.message || '');
+}
+}
+
+
+
 """
+ADMIN_HTML = r"""
 
-ADMIN_HTML = r"""<!DOCTYPE html>
-<html lang="ko">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>관리자 - 마법의 축제 블라인드 라운지</title>
-  <style>
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      font-family: "Pretendard", "Noto Sans KR", sans-serif;
-      color: #f8f6ff;
-      background:
-        radial-gradient(circle at 18% 18%, rgba(255, 110, 199, 0.24), transparent 45%),
-        radial-gradient(circle at 82% 20%, rgba(123, 97, 255, 0.32), transparent 50%),
-        linear-gradient(155deg, #090617 0%, #170c33 55%, #091326 100%);
-    }
-    .wrap { max-width: 960px; margin: 28px auto; padding: 0 18px 48px; }
-    .card {
-      background: rgba(20, 15, 44, 0.72);
-      backdrop-filter: blur(12px);
-      border: 1px solid rgba(255, 255, 255, 0.18);
-      border-radius: 22px;
-      padding: 20px;
-      margin-bottom: 16px;
-    }
-    h1, h2 { margin-top: 0; }
-    .theme-inputs {
-      display: grid;
-      grid-template-columns: 1fr;
-      gap: 10px;
-      margin-top: 10px;
-    }
-    .theme-row {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      background: rgba(255, 200, 240, 0.08);
-      border: 1px solid rgba(255, 210, 242, 0.28);
-      border-radius: 16px;
-      padding: 10px 12px;
-    }
-    .theme-tag {
-      padding: 5px 10px;
-      border-radius: 999px;
-      background: rgba(255, 145, 214, 0.25);
-      color: #ffe8f7;
-      font-weight: 700;
-      font-size: 0.85rem;
-      white-space: nowrap;
-    }
-    .theme-row input {
-      flex: 1;
-      padding: 9px 12px;
-      border-radius: 12px;
-      border: 1px solid rgba(255, 255, 255, 0.22);
-      background: rgba(10, 8, 24, 0.75);
-      color: #fff;
-      font-size: 0.95rem;
-    }
-    .btn-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; align-items: center; }
-    button {
-      padding: 10px 16px;
-      border-radius: 14px;
-      border: 1px solid rgba(255, 200, 240, 0.4);
-      background: linear-gradient(135deg, rgba(255, 110, 199, 0.42), rgba(123, 97, 255, 0.52));
-      color: #fff;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .badge {
-      display: inline-block; padding: 5px 11px; margin: 4px 6px 0 0;
-      border-radius: 999px; background: rgba(255,255,255,0.14); font-size: 0.9rem;
-    }
-    .highlight-box {
-      padding: 14px; border-radius: 14px;
-      background: rgba(255, 110, 199, 0.14);
-      border: 1px solid rgba(255, 180, 230, 0.35);
-      margin-top: 10px;
-    }
-    svg.graph-svg {
-      width: 100%; max-width: 760px; height: 340px; display: block;
-      margin: 12px auto 0; background: rgba(8, 6, 22, 0.72);
-      border-radius: 14px; border: 1px solid rgba(255,255,255,0.15);
-    }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <h1>🎛️ 관리자 제어판 · 마법의 축제 블라인드 라운지</h1>
 
-    <section class="card">
-      <h2>1. 5개 슬라이드 테마 입력 (각 90초 순차 진행)</h2>
-      <div class="theme-inputs" id="theme-inputs"></div>
-      <div class="btn-row">
-        <button onclick="saveThemes()">5개 테마 저장</button>
-        <button onclick="startThemes()">5개 테마 슬라이드 시작(90초/개)</button>
-      </div>
-    </section>
 
-    <section class="card">
-      <h2>2. 진행 상태 및 참가자</h2>
-      <div class="highlight-box" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-        <strong>현재 입장 인원</strong>
-        <span id="admin-participant-count" style="font-size:1.6rem;font-weight:900;color:#ffe1f5;">0명</span>
-        <span id="phase-label" class="badge">입장 대기</span>
-      </div>
-      <h3 style="margin-bottom:6px;">입장한 참가자 명단</h3>
-      <div id="admin-participants" class="highlight-box"><strong>아직 입장한 참가자가 없습니다.</strong></div>
-      <p id="admin-connection-status" style="color:#cfc5ed;font-size:.85rem;margin-bottom:0;">실시간 연결 확인 중...</p>
-      <div class="btn-row">
-        <button onclick="finalizeVote()">투표 마감 및 왕·여왕·커플 집계</button>
-        <button onclick="finishApp()">호감 관계도 확인 후 앱 마무리</button>
-      </div>
-    </section>
 
-    <section class="card">
-      <h2>3. 소개팅의 왕 · 여왕 · 매칭 커플</h2>
-      <div id="admin-winners" class="highlight-box">아직 결과가 집계되지 않았습니다.</div>
-    </section>
+관리자 대시보드 · 1:1 설렘 블라인드 라운지
 
-    <section class="card">
-      <h2>4. 호감 관계 도식화</h2>
-      <p style="margin:0; color:#d8ceff; font-size:0.9rem;">
-        핑크 양방향선 = 이성 상호 호감(커플) · 연보라 화살표 = 단방향 호감 표시
-      </p>
-      <svg id="admin-graph" class="graph-svg" viewBox="0 0 760 340"></svg>
-    </section>
-  </div>
+* { box-sizing: border-box; }
+body {
+margin: 0;
+min-height: 100vh;
+font-family: "Pretendard", -apple-system, BlinkMacSystemFont, "Noto Sans KR", sans-serif;
+color: #1e293b;
+background:
+radial-gradient(circle at 15% 15%, rgba(186, 230, 253, 0.85), transparent 45%),
+radial-gradient(circle at 85% 20%, rgba(251, 207, 232, 0.85), transparent 48%),
+linear-gradient(135deg, #f0f9ff 0%, #fff1f7 55%, #e0f2fe 100%);
+}
+.wrap { max-width: 1080px; margin: 28px auto; padding: 0 18px 60px; }
+.header-bar {
+display: flex;
+justify-content: space-between;
+align-items: center;
+flex-wrap: wrap;
+gap: 12px;
+margin-bottom: 20px;
+}
+.header-bar h1 {
+margin: 0;
+font-size: 1.7rem;
+font-weight: 800;
+background: linear-gradient(120deg, #0284c7, #db2777);
+-webkit-background-clip: text;
+-webkit-text-fill-color: transparent;
+}
+.card {
+background: rgba(255, 255, 255, 0.82);
+backdrop-filter: blur(18px);
+border: 1.5px solid rgba(255, 255, 255, 0.95);
+border-radius: 24px;
+padding: 22px;
+margin-bottom: 18px;
+box-shadow: 0 14px 34px rgba(148, 163, 184, 0.14);
+}
+h2 { margin: 0 0 14px; font-size: 1.2rem; font-weight: 800; color: #0f172a; }
+.theme-inputs { display: grid; gap: 10px; }
+.theme-row {
+display: flex;
+align-items: center;
+gap: 10px;
+background: rgba(240, 249, 255, 0.75);
+border: 1px solid #bae6fd;
+border-radius: 14px;
+padding: 8px 12px;
+}
+.theme-tag {
+padding: 4px 10px;
+border-radius: 999px;
+background: linear-gradient(135deg, #38bdf8, #f472b6);
+color: #fff;
+font-weight: 700;
+font-size: 0.82rem;
+white-space: nowrap;
+}
+.theme-row input {
+flex: 1;
+padding: 8px 12px;
+border-radius: 10px;
+border: 1px solid #cbd5e1;
+background: #fff;
+font-size: 0.95rem;
+}
+.btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
+button {
+padding: 9px 15px;
+border-radius: 12px;
+border: none;
+background: linear-gradient(135deg, #38bdf8, #f472b6);
+color: #fff;
+font-weight: 700;
+font-size: 0.9rem;
+cursor: pointer;
+box-shadow: 0 4px 12px rgba(244, 114, 182, 0.25);
+transition: transform 0.15s ease;
+}
+button:hover { transform: translateY(-1px); }
+button.btn-sky { background: linear-gradient(135deg, #38bdf8, #0284c7); }
+button.btn-outline {
+background: #fff;
+color: #475569;
+border: 1px solid #cbd5e1;
+box-shadow: none;
+}
+/* 진행 중인 방 목록 그리드 */
+.rooms-grid {
+display: grid;
+grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+gap: 16px;
+}
+.room-card {
+background: linear-gradient(145deg, rgba(255,255,255,0.95), rgba(240,249,255,0.9));
+border: 1.5px solid #bae6fd;
+border-radius: 20px;
+padding: 18px;
+box-shadow: 0 8px 20px rgba(56, 189, 248, 0.08);
+}
+.room-header {
+display: flex;
+justify-content: space-between;
+align-items: center;
+margin-bottom: 10px;
+}
+.room-title { font-size: 1.15rem; font-weight: 800; color: #0369a1; }
+.phase-badge {
+padding: 4px 11px;
+border-radius: 999px;
+font-size: 0.8rem;
+font-weight: 800;
+background: #fce7f3;
+color: #be185d;
+}
+.participant-chip {
+display: inline-block;
+padding: 5px 10px;
+margin: 3px 4px 3px 0;
+border-radius: 999px;
+font-size: 0.85rem;
+font-weight: 700;
+background: #e0f2fe;
+color: #0369a1;
+}
+.participant-chip.female { background: #fce7f3; color: #be185d; }
+.room-detail-box {
+margin-top: 10px;
+padding: 10px 12px;
+border-radius: 12px;
+background: rgba(255, 255, 255, 0.85);
+border: 1px solid #e2e8f0;
+font-size: 0.88rem;
+line-height: 1.5;
+}
 
-  <script>
-    const defaultAdminThemes = [
-      "오늘 가장 설레었던 첫인상 포인트는?",
-      "요즘 나를 웃게 만드는 최애 취미나 음식은?",
-      "주말에 함께 가면 좋을 마법 같은 데이트 코스는?",
-      "상대방에게 꼭 해주고 싶은 달콤한 한마디는?",
-      "오늘 밤, 가장 마음이 끌리는 사람은 누구일까요?"
-    ];
 
-    const themeInputsBox = document.getElementById('theme-inputs');
-    themeInputsBox.innerHTML = defaultAdminThemes.map((val, idx) => `
-      <div class="theme-row">
-        <span class="theme-tag">🎀 테마 ${idx + 1}</span>
-        <input id="theme-input-${idx}" type="text" value="${val}" placeholder="${idx + 1}번째 테마를 입력하세요" />
-      </div>
-    `).join('');
 
-    let adminWs = null;
-    let adminReconnectTimer = null;
-    let adminPingTimer = null;
-    function connectAdminSocket() {
-      if (adminWs && (adminWs.readyState === WebSocket.OPEN || adminWs.readyState === WebSocket.CONNECTING)) return;
-      adminWs = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/main`);
-      adminWs.onopen = () => {
-        document.getElementById('admin-connection-status').textContent = '● 실시간 연결됨 · 연결이 끊기면 자동 재연결합니다.';
-        clearInterval(adminPingTimer);
-        adminPingTimer = setInterval(() => {
-          if (adminWs && adminWs.readyState === WebSocket.OPEN) adminWs.send(JSON.stringify({type: 'ping'}));
-        }, 20000);
-      };
-      adminWs.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data);
-          if (msg.type === 'state') renderAdminState(msg.data);
-        } catch (_) { /* 잘못된 메시지는 무시 */ }
-      };
-      adminWs.onclose = () => {
-        clearInterval(adminPingTimer);
-        document.getElementById('admin-connection-status').textContent = '실시간 연결 재시도 중 · 상태는 자동 갱신됩니다.';
-        clearTimeout(adminReconnectTimer);
-        adminReconnectTimer = setTimeout(connectAdminSocket, 2000);
-      };
-      adminWs.onerror = () => { try { adminWs.close(); } catch (_) {} };
-    }
-    connectAdminSocket();
 
-    async function refreshAdminState() {
-      try {
-        const res = await fetch('/api/state/main', {cache: 'no-store'});
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data.state) renderAdminState(data.state);
-      } catch (_) { /* 다음 주기에 재시도 */ }
-    }
-    setInterval(refreshAdminState, 2000);
-    refreshAdminState();
 
-    function readThemeInputs() {
-      const arr = [];
-      for (let i = 0; i < 5; i++) {
-        arr.push(document.getElementById(`theme-input-${i}`).value.trim());
-      }
-      return arr;
-    }
+🎛️ 관리자 제어판 · 1:1 설렘 블라인드 라운지
+● 실시간 모니터링 연결 중...
+1. 공통 5개 테마 설정 (각 방에 일괄 적용)
 
-    async function saveThemes() {
-      const themes = readThemeInputs();
-      if (themes.some(t => !t)) {
-        return alert('5개의 테마를 모두 입력해 주세요.');
-      }
-      const res = await fetch('/api/set-themes', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ room_id: 'main', themes })
-      });
-      const data = await res.json();
-      if (!res.ok) alert(data.detail || '테마 저장 실패');
-      else alert('5개 테마가 저장되었습니다.');
-    }
 
-    async function startThemes() {
-      const res = await fetch('/api/start-themes/main', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) alert(data.detail || '테마 시작 실패');
-    }
+모든 방에 5개 테마 저장 적용
+2. 진행 중인 전체 방 현황 (0개 방)
+새로고침
 
-    async function finalizeVote() {
-      const res = await fetch('/api/finalize-vote/main', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) alert(data.detail || '집계 실패');
-    }
+현재 생성된 방이 없습니다. 사용자가 방 번호를 입력해 입장하면 이곳에 실시간 표시됩니다.
+const defaultAdminThemes = [
+"오늘 가장 설레었던 첫인상 포인트는?",
+"요즘 나를 웃게 만드는 최애 취미나 음식은?",
+"주말에 함께 가면 좋을 마법 같은 데이트 코스는?",
+"상대방에게 꼭 해주고 싶은 달콤한 한마디는?",
+"오늘 밤, 가장 마음이 끌리는 사람은 누구일까요?"
+];
+let cachedRooms = [];
+const themeInputsBox = document.getElementById('theme-inputs');
+themeInputsBox.innerHTML = defaultAdminThemes.map((val, idx) => <div class="theme-row"> <span class="theme-tag">테마 ${idx + 1}</span> <input id="theme-input-${idx}" type="text" value="${val}" /> </div>).join('');
+function escapeHtml(value) {
+return String(value).replace(/[&<>"']/g, ch => ({'&':'&','<':'<','>':'>','"':'"',"'":'''}[ch]));
+}
+let adminWs = null;
+function connectAdminSocket() {
+if (adminWs && (adminWs.readyState === WebSocket.OPEN || adminWs.readyState === WebSocket.CONNECTING)) return;
+adminWs = new WebSocket(${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/admin);
+adminWs.onopen = () => {
+document.getElementById('admin-conn-status').textContent = '● 전체 방 실시간 모니터링 중';
+};
+adminWs.onmessage = (ev) => {
+try {
+const msg = JSON.parse(ev.data);
+if (msg.type === 'rooms_state') {
+cachedRooms = msg.data || [];
+renderRooms(cachedRooms);
+}
+} catch (_) {}
+};
+adminWs.onclose = () => {
+document.getElementById('admin-conn-status').textContent = '재연결 시도 중...';
+setTimeout(connectAdminSocket, 2000);
+};
+}
+connectAdminSocket();
+async function refreshAllRooms() {
+try {
+const res = await fetch('/api/admin/rooms', { cache: 'no-store' });
+if (!res.ok) return;
+const data = await res.json();
+cachedRooms = data.rooms || [];
+renderRooms(cachedRooms);
+} catch (_) {}
+}
+setInterval(refreshAllRooms, 2500);
+refreshAllRooms();
+function readThemeInputs() {
+const arr = [];
+for (let i = 0; i < 5; i++) arr.push(document.getElementById(theme-input-${i}).value.trim());
+return arr;
+}
+async function saveThemesAllRooms() {
+const themes = readThemeInputs();
+if (themes.some(t => !t)) return alert('5개의 테마를 모두 입력해 주세요.');
+const targetIds = cachedRooms.length ? cachedRooms.map(r => r.room_id) : ['101'];
+for (const rid of targetIds) {
+await fetch('/api/set-themes', {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ room_id: rid, themes })
+});
+}
+alert('입력한 5개 테마가 적용되었습니다.');
+refreshAllRooms();
+}
+async function startRoomThemes(roomId) {
+const themes = readThemeInputs();
+if (!themes.some(t => !t)) {
+await fetch('/api/set-themes', {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ room_id: roomId, themes })
+});
+}
+const res = await fetch(/api/start-themes/${encodeURIComponent(roomId)}, { method: 'POST' });
+const data = await res.json();
+if (!res.ok) alert(data.detail || '시작 실패');
+}
+async function advanceRoomTheme(roomId) {
+const res = await fetch(/api/advance-theme/${encodeURIComponent(roomId)}, { method: 'POST' });
+const data = await res.json();
+if (!res.ok) alert(data.detail || '테마 넘기기 실패');
+}
+async function resetRoom(roomId) {
+if (!confirm(방 #${roomId}을 초기 상태로 리셋하시겠습니까?)) return;
+await fetch(/api/finish/${encodeURIComponent(roomId)}, { method: 'POST' });
+}
+function renderRooms(roomsList) {
+document.getElementById('total-rooms-count').textContent = roomsList.length;
+const container = document.getElementById('rooms-container');
+if (!roomsList.length) {
+container.innerHTML = '현재 생성된 방이 없습니다. 사용자가 방 번호를 입력해 입장하면 이곳에 실시간 표시됩니다.';
+return;
+}
+const phaseLabels = {
+lobby: '1:1 입장 대기',
+themes: '테마 진행 중',
+confirm_next: '방 나가기 여부 확인 중',
+offline_choice: '오프라인 만남 선택 중',
+result: '최종 결과 공개',
+aborted: '참가자 퇴장 종료',
+finished: '라운드 종료'
+};
+container.innerHTML = roomsList.map(r => {
+const people = r.participants || [];
+const peopleHtml = people.length
+? people.map(p => <span class="participant-chip ${p.gender === 'F' ? 'female' : ''}">${escapeHtml(p.display_name)}</span>).join('')
+: '입장한 참가자 없음';
+let statusDetail = '';
+if (r.phase === 'themes') {
+statusDetail = <strong>테마 ${r.theme_step}/${r.total_theme_steps}:</strong> ${escapeHtml(r.current_theme)};
+} else if (r.phase === 'confirm_next') {
+const decidedCount = Object.keys(r.next_decisions || {}).length;
+statusDetail = 계속 진행 여부 응답: <strong>${decidedCount} / ${people.length}명</strong>;
+} else if (r.phase === 'offline_choice') {
+const chosenCount = Object.keys(r.offline_choices || {}).length;
+statusDetail = 오프라인 만남 선택 완료: <strong>${chosenCount} / ${people.length}명</strong>;
+} else if ((r.phase === 'result' || r.phase === 'finished') && r.result) {
+statusDetail = <strong>결과:</strong> ${escapeHtml(r.result.message)};
+} else {
+statusDetail = 인원: ${people.length} / 2명;
+}
+return <div class="room-card"> <div class="room-header"> <span class="room-title">🚪 방 #${escapeHtml(r.room_id)}</span> <span class="phase-badge">${phaseLabels[r.phase] || r.phase}</span> </div> <div>${peopleHtml}</div> <div class="room-detail-box">${statusDetail}</div> <div class="btn-row"> <button class="btn-sky" onclick="startRoomThemes('${escapeHtml(r.room_id)}')">테마 시작</button> <button onclick="advanceRoomTheme('${escapeHtml(r.room_id)}')">테마 넘기기</button> <button class="btn-outline" onclick="resetRoom('${escapeHtml(r.room_id)}')">방 초기화</button> </div> </div>;
+}).join('');
+}
 
-    async function finishApp() {
-      if (!confirm('호감 관계 도식화를 확인하셨나요? 앱을 마무리하고 초기 상태로 돌아갑니다.')) return;
-      await fetch('/api/finish/main', { method: 'POST' });
-    }
 
-    function renderGraph(svgEl, participants, edges) {
-      svgEl.innerHTML = '';
-      if (!participants.length) return;
 
-      const cx = 380, cy = 170, rx = 250, ry = 115;
-      const coords = {};
-      participants.forEach((p, idx) => {
-        const angle = (2 * Math.PI * idx) / participants.length - Math.PI / 2;
-        coords[p.id] = {
-          x: cx + rx * Math.cos(angle),
-          y: cy + ry * Math.sin(angle),
-          p
-        };
-      });
-
-      const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
-      defs.innerHTML = `
-        <marker id="arrow-one" markerWidth="8" markerHeight="8" refX="18" refY="3" orient="auto">
-          <path d="M0,0 L0,6 L8,3 z" fill="#b794f4" />
-        </marker>
-        <marker id="arrow-mutual" markerWidth="8" markerHeight="8" refX="18" refY="3" orient="auto">
-          <path d="M0,0 L0,6 L8,3 z" fill="#ff79c6" />
-        </marker>
-      `;
-      svgEl.appendChild(defs);
-
-      edges.forEach((e) => {
-        const a = coords[e.from_id];
-        const b = coords[e.to_id];
-        if (!a || !b) return;
-        const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-        line.setAttribute('x1', a.x); line.setAttribute('y1', a.y);
-        line.setAttribute('x2', b.x); line.setAttribute('y2', b.y);
-        line.setAttribute('stroke', e.mutual ? '#ff79c6' : '#b794f4');
-        line.setAttribute('stroke-width', e.mutual ? '3.2' : '1.8');
-        line.setAttribute('stroke-dasharray', e.mutual ? 'none' : '5,4');
-        line.setAttribute('marker-end', e.mutual ? 'url(#arrow-mutual)' : 'url(#arrow-one)');
-        svgEl.appendChild(line);
-      });
-
-      Object.values(coords).forEach(({ x, y, p }) => {
-        const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        circle.setAttribute('cx', x); circle.setAttribute('cy', y); circle.setAttribute('r', '22');
-        circle.setAttribute('fill', p.gender === 'M' ? '#3b82f6' : '#ec4899');
-        circle.setAttribute('stroke', '#ffffff'); circle.setAttribute('stroke-width', '2');
-
-        const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        label.setAttribute('x', x); label.setAttribute('y', y + 36);
-        label.setAttribute('text-anchor', 'middle'); label.setAttribute('fill', '#ffffff');
-        label.setAttribute('font-size', '12'); label.textContent = p.display_name;
-
-        g.appendChild(circle); g.appendChild(label);
-        svgEl.appendChild(g);
-      });
-    }
-
-    function escapeHtml(value) {
-      return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-    }
-
-    function renderAdminState(s) {
-      if (!s) return;
-
-      const phaseNames = {lobby:'입장 대기', themes:'테마 진행 중', voting:'투표 진행 중', result:'결과 공개', finished:'행사 종료'};
-      document.getElementById('phase-label').textContent = phaseNames[s.phase] || s.phase;
-      document.getElementById('admin-participant-count').textContent = `${(s.participants || []).length}명`;
-
-      if (Array.isArray(s.themes) && s.themes.length === 5) {
-        s.themes.forEach((t, idx) => {
-          const inp = document.getElementById(`theme-input-${idx}`);
-          if (inp && document.activeElement !== inp) inp.value = t;
-        });
-      }
-
-      document.getElementById('admin-participants').innerHTML =
-        (s.participants || []).map((p, idx) => `<span class="badge">${idx + 1}. ${escapeHtml(p.display_name)}</span>`).join('') || '<strong>아직 입장한 참가자가 없습니다.</strong>';
-
-      if (s.result) {
-        const kings = s.result.kings.map(k => `${k.display_name} (${k.votes}표)`).join(', ') || '없음';
-        const queens = s.result.queens.map(q => `${q.display_name} (${q.votes}표)`).join(', ') || '없음';
-        const couples = s.result.couples.map(c => c.label).join(', ') || '성사된 커플 없음';
-        document.getElementById('admin-winners').innerHTML = `
-          <div><strong>👑 소개팅의 왕:</strong> ${kings}</div>
-          <div style="margin-top:6px;"><strong>👸 소개팅의 여왕:</strong> ${queens}</div>
-          <div style="margin-top:6px;"><strong>💞 매칭 커플(이성 상호 호감):</strong> ${couples}</div>
-        `;
-      }
-
-      renderGraph(document.getElementById('admin-graph'), s.participants || [], s.edges || []);
-    }
-  </script>
-</body>
-</html>
 """
-
-
 @app.get("/", response_class=HTMLResponse)
 async def index_page():
-    return HTMLResponse(USER_HTML)
-
-
+return HTMLResponse(USER_HTML)
 @app.get("/admin", response_class=HTMLResponse)
 async def admin_page():
-    return HTMLResponse(ADMIN_HTML)
-
-
-if __name__ == "__main__":
-    host = os.getenv("HOST", "0.0.0.0")
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("main:app", host=host, port=port, reload=False)
+return HTMLResponse(ADMIN_HTML)
+if name == "main":
+host = os.getenv("HOST", "0.0.0.0")
+port = int(os.getenv("PORT", "8000"))
+uvicorn.run("main:app", host=host, port=port, reload=False)
