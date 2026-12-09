@@ -176,7 +176,15 @@
         container.innerHTML = '<p style="color:#64748b;">현재 생성된 방이 없습니다. 사용자가 방 번호를 입력해 입장하면 이곳에 실시간 표시됩니다.</p>';
         return;
       }
-      const phaseLabels = { lobby: '1:1 입장 대기', themes: '테마 진행 중', confirm_next: '방 나가기 여부 확인 중', offline_choice: '오프라인 만남 선택 중', result: '최종 결과 공개', aborted: '참가자 퇴장 종료', finished: '라운드 종료' };
+      const phaseLabels = {
+        lobby: '1:1 입장 대기',
+        themes: '테마 진행 중',
+        confirm_next: '방 나가기 여부 확인 중',
+        offline_choice: '오프라인 만남 선택 중',
+        result: '최종 결과 공개',
+        aborted: '참가자 퇴장 종료',
+        finished: '라운드 종료'
+      };
       container.innerHTML = roomsList.map(r => {
         const people = Array.isArray(r.participants) ? r.participants : new Array();
         const peopleHtml = people.length
@@ -188,20 +196,24 @@
         else if (r.phase === 'offline_choice') statusDetail = `오프라인 만남 선택 완료: <strong>${Object.keys(r.offline_choices || {}).length} / ${people.length}명</strong>`;
         else if ((r.phase === 'result' || r.phase === 'finished') && r.result) statusDetail = `<strong>결과:</strong> ${escapeHtml(r.result.message)}`;
         else statusDetail = `인원: ${people.length} / 2명`;
-        return `
-          <div class="room-card">
-            <div class="room-header">
-              <span class="room-title">🚪 방 #${escapeHtml(r.room_id)}</span>
-${phaseLabels[r.phase] || r.phase}
 
-${peopleHtml}
-${statusDetail}
-
-테마 시작
-테마 넘기기
-방 초기화
-
-
-`;
-}).join('');
-}
+        return [
+          '<div class="room-card">',
+          '<div class="room-header">',
+          `<span class="room-title">🚪 방 #${escapeHtml(r.room_id)}</span>`,
+          `<span class="phase-badge">${phaseLabels[r.phase] || r.phase}</span>`,
+          '</div>',
+          `<div>${peopleHtml}</div>`,
+          `<div class="room-detail-box">${statusDetail}</div>`,
+          '<div class="btn-row">',
+          `<button class="btn-sky" onclick="startRoomThemes('${escapeHtml(r.room_id)}')">테마 시작</button>`,
+          `<button onclick="advanceRoomTheme('${escapeHtml(r.room_id)}')">테마 넘기기</button>`,
+          `<button class="btn-outline" onclick="resetRoom('${escapeHtml(r.room_id)}')">방 초기화</button>`,
+          '</div>',
+          '</div>'
+        ].join('');
+      }).join('');
+    }
+  </script>
+</body>
+</html>
