@@ -44,6 +44,11 @@ class OfflineDecisionRequest(BaseModel):
     user_id: str
     want_offline: bool
 
+class ChatMessageRequest(BaseModel):
+    room_id: str
+    user_id: str
+    text: str
+
 class RoomState:
     def __init__(self, room_id: str):
         self.room_id = room_id
@@ -55,6 +60,8 @@ class RoomState:
         self.offline_choices: Dict[str, bool] = {}
         self.result_summary: Optional[dict] = None
         self.logs: List[dict] = []
+        self.messages: List[dict] = []
+
 
     def format_display_name(self, nickname: str, gender: str) -> str:
         prefix = "[남]" if gender == "M" else "[여]"
@@ -91,6 +98,7 @@ class RoomState:
             "next_decisions": self.next_decisions,
             "offline_choices": self.offline_choices,
             "result": self.result_summary,
+           "messages": self.messages[-100:],
         }
 
     def reset_to_initial(self):
@@ -101,6 +109,8 @@ class RoomState:
         self.next_decisions.clear()
         self.offline_choices.clear()
         self.result_summary = None
+        self.messages.clear()
+
 
 rooms: Dict[str, RoomState] = {}
 connections: Dict[str, List[WebSocket]] = {}
@@ -185,6 +195,30 @@ async def join_room(req: JoinRequest):
     room.add_log("JOIN", f"[방 {room.room_id}] {display_name} ({user_id}) 입장")
     await broadcast(room)
     return {"user": user, "state": room.snapshot()}
+
+@app.post("/api/chat")
+async def send_chat_message(req: ChatMessageRequest):
+    room = get_room(req.room_id)
+    if room.phase != "themes":
+        raise HTTPException(status_code=400, detail="현재는 대화 시간이 아닙니다.")
+    if req.user_id not in room.participants:
+        raise HTTPException(status_code=404, detail="참가자 정보를 찾을 수 없습니다.")
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="메시지를 입력해 주세요.")
+    user = room.participants[req.user_id]
+    msg = {
+        "id": str(uuid.uuid4())[:8],
+        "user_id": user["id"],
+        "display_name": user["display_name"],
+        "gender": user["gender"],
+        "text": text[:300],
+        "time": datetime.now(timezone.utc).strftime("%H:%M"),
+    }
+    room.messages.append(msg)
+    room.add_log("CHAT", f"{user['display_name']}: {text[:100]}")
+    await broadcast(room)
+    return {"ok": True}
 
 @app.post("/api/set-themes")
 async def set_themes(req: ThemesRequest):
