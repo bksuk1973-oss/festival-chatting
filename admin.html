@@ -57,7 +57,7 @@
       <span id="admin-conn-status" style="font-weight:700; color:#0284c7;">● 실시간 모니터링 연결 중...</span>
     </div>
     <section class="card">
-      <h2>1. 공통 5개 테마 설정 (각 방에 일괄 적용)</h2>
+      <h2>1. 공통 5개 테마 직접 입력 및 설정</h2>
       <div class="theme-inputs" id="theme-inputs"></div>
       <div class="btn-row"><button onclick="saveThemesAllRooms()">모든 방에 5개 테마 저장 적용</button></div>
     </section>
@@ -72,24 +72,22 @@
     </section>
   </div>
   <script>
-    const defaultAdminThemes = [
-      "오늘 가장 설레었던 첫인상 포인트는?",
-      "요즘 나를 웃게 만드는 최애 취미나 음식은?",
-      "주말에 함께 가면 좋을 마법 같은 데이트 코스는?",
-      "상대방에게 꼭 해주고 싶은 달콤한 한마디는?",
-      "오늘 밤, 가장 마음이 끌리는 사람은 누구일까요?"
-    ];
-    let cachedRooms = [];
-    document.getElementById('theme-inputs').innerHTML = defaultAdminThemes.map((val, idx) => `
-      <div class="theme-row">
-        <span class="theme-tag">테마 ${idx + 1}</span>
-        <input id="theme-input-${idx}" type="text" value="${val}" />
-      </div>
-    `).join('');
+    let cachedRooms = new Array();
 
     function escapeHtml(value) {
       return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
     }
+
+    function renderThemeInputs(themesList) {
+      const box = document.getElementById('theme-inputs');
+      box.innerHTML = [0, 1, 2, 3, 4].map(idx => `
+        <div class="theme-row">
+          <span class="theme-tag">테마 ${idx + 1}</span>
+          <input id="theme-input-${idx}" type="text" placeholder="테마 ${idx + 1} 질문을 직접 입력하세요" value="${escapeHtml((themesList && themesList[idx]) || '')}" />
+        </div>
+      `).join('');
+    }
+    renderThemeInputs(new Array());
 
     let adminWs = null;
     function connectAdminSocket() {
@@ -99,7 +97,10 @@
       adminWs.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === 'rooms_state') { cachedRooms = msg.data || []; renderRooms(cachedRooms); }
+          if (msg.type === 'rooms_state') {
+            cachedRooms = Array.isArray(msg.data) ? msg.data : new Array();
+            renderRooms(cachedRooms);
+          }
         } catch (_) {}
       };
       adminWs.onclose = () => {
@@ -114,7 +115,7 @@
         const res = await fetch('/api/admin/rooms', { cache: 'no-store' });
         if (!res.ok) return;
         const data = await res.json();
-        cachedRooms = data.rooms || [];
+        cachedRooms = Array.isArray(data.rooms) ? data.rooms : new Array();
         renderRooms(cachedRooms);
       } catch (_) {}
     }
@@ -122,7 +123,7 @@
     refreshAllRooms();
 
     function readThemeInputs() {
-      const arr = [];
+      const arr = new Array();
       for (let i = 0; i < 5; i++) arr.push(document.getElementById(`theme-input-${i}`).value.trim());
       return arr;
     }
@@ -130,18 +131,27 @@
     async function saveThemesAllRooms() {
       const themes = readThemeInputs();
       if (themes.some(t => !t)) return alert('5개의 테마를 모두 입력해 주세요.');
-      const targetIds = cachedRooms.length ? cachedRooms.map(r => r.room_id) : ['101'];
-      for (const rid of targetIds) {
-        await fetch('/api/set-themes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ room_id: rid, themes }) });
+      const res = await fetch('/api/set-themes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ room_id: 'ALL', themes })
+      });
+      if (!res.ok) {
+        const data = await res.json();
+        return alert(data.detail || '테마 저장에 실패했습니다.');
       }
-      alert('입력한 5개 테마가 적용되었습니다.');
+      alert('입력하신 5개 테마가 저장되었습니다. (기존 방 및 새로 생성되는 방 모두 적용)');
       refreshAllRooms();
     }
 
     async function startRoomThemes(roomId) {
       const themes = readThemeInputs();
       if (!themes.some(t => !t)) {
-        await fetch('/api/set-themes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ room_id: roomId, themes }) });
+        await fetch('/api/set-themes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ room_id: roomId, themes })
+        });
       }
       const res = await fetch(`/api/start-themes/${encodeURIComponent(roomId)}`, { method: 'POST' });
       const data = await res.json();
@@ -168,7 +178,7 @@
       }
       const phaseLabels = { lobby: '1:1 입장 대기', themes: '테마 진행 중', confirm_next: '방 나가기 여부 확인 중', offline_choice: '오프라인 만남 선택 중', result: '최종 결과 공개', aborted: '참가자 퇴장 종료', finished: '라운드 종료' };
       container.innerHTML = roomsList.map(r => {
-        const people = r.participants || [];
+        const people = Array.isArray(r.participants) ? r.participants : new Array();
         const peopleHtml = people.length
           ? people.map(p => `<span class="participant-chip ${p.gender === 'F' ? 'female' : ''}">${escapeHtml(p.display_name)}</span>`).join('')
           : '<span style="color:#94a3b8;">입장한 참가자 없음</span>';
@@ -182,10 +192,11 @@
           <div class="room-card">
             <div class="room-header">
               <span class="room-title">🚪 방 #${escapeHtml(r.room_id)}</span>
-              <span class="phase-badge">${phaseLabels[r.phase] || r.phase}</span>
-            </div>
-            <div>${peopleHtml}</div>
-            <div class="room-detail-box">${statusDetail}</div>
+${phaseLabels[r.phase] || r.phase}
+
+${peopleHtml}
+${statusDetail}
+
 테마 시작
 테마 넘기기
 방 초기화
@@ -194,5 +205,3 @@
 `;
 }).join('');
 }
-
-
