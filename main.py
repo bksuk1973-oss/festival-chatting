@@ -1,4 +1,3 @@
-python
 import asyncio
 import json
 import os
@@ -31,7 +30,7 @@ app = FastAPI(title="Festival Blind Lounge 1:1")
 class JoinRequest(BaseModel):
     room_id: str
     nickname: str
-    gender: str  # "M" or "F"
+    gender: str
 
 
 class ThemesRequest(BaseModel):
@@ -42,7 +41,7 @@ class ThemesRequest(BaseModel):
 class NextThemeDecisionRequest(BaseModel):
     room_id: str
     user_id: str
-    decision: str  # "stay" | "leave"
+    decision: str
 
 
 class OfflineDecisionRequest(BaseModel):
@@ -54,13 +53,12 @@ class OfflineDecisionRequest(BaseModel):
 class RoomState:
     def __init__(self, room_id: str):
         self.room_id = room_id
-        # "lobby" | "themes" | "confirm_next" | "offline_choice" | "result" | "aborted" | "finished"
         self.phase: str = "lobby"
         self.participants: Dict[str, dict] = {}
         self.themes: List[str] = list(DEFAULT_THEMES)
         self.current_theme_index: int = 0
-        self.next_decisions: Dict[str, str] = {}  # user_id -> "stay" | "leave"
-        self.offline_choices: Dict[str, bool] = {}  # user_id -> True | False
+        self.next_decisions: Dict[str, str] = {}
+        self.offline_choices: Dict[str, bool] = {}
         self.result_summary: Optional[dict] = None
         self.logs: List[dict] = []
 
@@ -254,7 +252,6 @@ async def start_themes(room_id: str):
 
 @app.post("/api/advance-theme/{room_id}")
 async def advance_theme(room_id: str):
-    """시간 조작 없이 임의로 현재 테마를 마치고 '방 나가기 여부 확인' 단계로 전환"""
     room = get_room(room_id)
     if room.phase != "themes":
         raise HTTPException(status_code=400, detail="현재 테마 진행 중이 아닙니다.")
@@ -268,7 +265,6 @@ async def advance_theme(room_id: str):
 
 @app.post("/api/next-decision")
 async def submit_next_decision(req: NextThemeDecisionRequest):
-    """테마를 넘길 때마다 방을 나갈지 계속할지 선택. 한 명이라도 나가면 즉시 두 명 모두 퇴장 처리"""
     room = get_room(req.room_id)
     if room.phase != "confirm_next":
         raise HTTPException(status_code=400, detail="현재는 진행 여부를 선택하는 단계가 아닙니다.")
@@ -296,17 +292,16 @@ async def submit_next_decision(req: NextThemeDecisionRequest):
             room.current_theme_index += 1
             room.next_decisions.clear()
             room.phase = "themes"
-room.add_log("THEME_NEXT", f"테마 {room.current_theme_index + 1} 시작")
-else:
-    room.next_decisions.clear()
-    room.offline_choices.clear()
-    room.phase = "offline_choice"
-    room.add_log("PHASE_OFFLINE", "5개 테마 종료, 오프라인 만남 희망 여부 선택 시작")
+            room.add_log("THEME_NEXT", f"테마 {room.current_theme_index + 1} 시작")
+        else:
+            room.next_decisions.clear()
+            room.offline_choices.clear()
+            room.phase = "offline_choice"
+            room.add_log("PHASE_OFFLINE", "5개 테마 종료, 오프라인 만남 희망 여부 선택 시작")
 await broadcast(room)
 return {"ok": True, "aborted": False, "state": room.snapshot()}
 @app.post("/api/offline-choice")
 async def submit_offline_choice(req: OfflineDecisionRequest):
-"""마지막 단계: 오프라인 만남 희망 여부 선택"""
 room = get_room(req.room_id)
 if room.phase != "offline_choice":
 raise HTTPException(status_code=400, detail="현재는 오프라인 만남 선택 시간이 아닙니다.")
@@ -412,7 +407,6 @@ radial-gradient(circle at 50% 90%, rgba(253, 230, 243, 0.8) 0%, transparent 55%)
 linear-gradient(135deg, #f0f9ff 0%, #fff1f7 52%, #e8f6ff 100%);
 overflow-x: hidden;
 }
-/* 웹 인터랙티브 배경 오브제 */
 .ambient-layer {
 position: fixed;
 inset: 0;
@@ -456,7 +450,6 @@ max-width: 720px;
 margin: 0 auto;
 padding: 32px 18px 60px;
 }
-/* 상단 헤더 & 인터랙티브 프로그레스 스텝퍼 */
 .brand-header {
 text-align: center;
 margin-bottom: 24px;
@@ -515,7 +508,6 @@ background: linear-gradient(135deg, #38bdf8, #f472b6);
 color: #fff;
 box-shadow: 0 4px 12px rgba(244, 114, 182, 0.3);
 }
-/* 모던 글래스 카드 (종이 질감 배제, 입체적 광택과 블러 강조) */
 .modern-panel {
 background: var(--glass-bg);
 backdrop-filter: blur(20px);
@@ -567,7 +559,6 @@ input:focus, select:focus {
 border-color: #f472b6;
 box-shadow: 0 0 0 4px rgba(244, 114, 182, 0.16);
 }
-/* 인터랙티브 버튼 */
 .btn-primary {
 width: 100%;
 padding: 14px 20px;
@@ -585,7 +576,6 @@ transition: transform 0.18s ease, box-shadow 0.18s ease, opacity 0.18s ease;
 transform: translateY(-2px);
 box-shadow: 0 14px 28px rgba(56, 189, 248, 0.36);
 }
-.btn-primary:active:not(:disabled) { transform: translateY(0); }
 .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn-sky {
 padding: 14px 20px;
@@ -623,7 +613,6 @@ cursor: pointer;
 transition: all 0.18s ease;
 }
 .btn-sky:hover, .btn-pink:hover, .btn-soft:hover { transform: translateY(-2px); }
-/* 1:1 매칭 슬롯 시각화 */
 .duo-slots {
 display: grid;
 grid-template-columns: 1fr auto 1fr;
@@ -668,7 +657,6 @@ animation: pulseHeart 1.6s infinite;
 0%, 100% { transform: scale(1); }
 50% { transform: scale(1.22); }
 }
-/* 테마 스테이지 */
 .theme-stage {
 background: linear-gradient(135deg, rgba(224,242,254,0.85), rgba(252,231,243,0.85));
 border: 1.5px solid #fff;
@@ -735,9 +723,6 @@ box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
 
 
 
-
-
-
 🩵
 🩷
 ✨
@@ -777,26 +762,29 @@ box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
 상대방과 충분히 이야기를 나누셨다면, 아래 버튼을 눌러 다음 단계로 넘어가세요.
 이 테마 마치고 다음으로 넘어가기 →
 💬 잠깐! 다음 테마로 넘어가기 전 확인
+
 이 채팅방을 나가시겠습니까?
 한 분이라도 ‘방 나가기’를 선택하시면 즉시 두 분 모두 방에서 퇴장됩니다.
 
 두 분 모두 ‘계속 대화하기’를 선택하면 다음 단계로 이어집니다.
 선택을 기다리는 중입니다...
 
-
 계속 대화하기 💞
 방 나가기 🚪
+
 🌟 5가지 테마 완료 · 마지막 설렘 선택
+
 상대방과의 오프라인 만남을 원하시나요?
 투표 대신 두 분의 진심을 확인합니다.
 
 서로 ‘오프라인 만남을 원해요’를 선택하시면 최종 매칭이 성사됩니다!
 신중하게 마음을 선택해 주세요.
 
-
 오프라인 만남을 원해요 🩷
 원하지 않아요
+
 ✨ 1:1 오프라인 만남 최종 결과 ✨
+
 
 확인 및 처음 화면으로
 🚪 채팅방이 종료되었습니다
@@ -938,7 +926,6 @@ document.getElementById(id).classList.toggle('active', id === activeId);
 function renderUserState(s) {
 if (!s) return;
 const phase = s.phase;
-// 방이 리셋되어 내가 명단에 없으면 초기 화면으로 복귀
 if (me && phase === 'lobby' && !(s.participants || []).some(p => p.id === me.id)) {
 resetClientToLobby();
 return;
@@ -1095,7 +1082,6 @@ color: #475569;
 border: 1px solid #cbd5e1;
 box-shadow: none;
 }
-/* 진행 중인 방 목록 그리드 */
 .rooms-grid {
 display: grid;
 grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
