@@ -88,30 +88,37 @@
       </div>
     </section>
   </div>
-  <script>
+    <script>
     let cachedRooms = new Array();
 
     function escapeHtml(value) {
-      return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+      return String(value).replace(/[&<>"']/g, function(ch) {
+        return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch];
+      });
     }
 
     function renderThemeInputs(themesList) {
       const box = document.getElementById('theme-inputs');
-      box.innerHTML = [0, 1, 2, 3, 4].map(idx => `
-        <div class="theme-row">
-          <span class="theme-tag">테마 ${idx + 1}</span>
-          <input id="theme-input-${idx}" type="text" placeholder="테마 ${idx + 1} 질문을 직접 입력하세요" value="${escapeHtml((themesList && themesList[idx]) || '')}" />
-        </div>
-      `).join('');
+      const indices = new Array(0, 1, 2, 3, 4);
+      box.innerHTML = indices.map(function(idx) {
+        const val = (themesList && themesList[idx]) ? themesList[idx] : '';
+        return '<div class="theme-row">' +
+          '<span class="theme-tag">테마 ' + (idx + 1) + '</span>' +
+          '<input id="theme-input-' + idx + '" type="text" placeholder="테마 ' + (idx + 1) + ' 질문을 직접 입력하세요" value="' + escapeHtml(val) + '" />' +
+          '</div>';
+      }).join('');
     }
     renderThemeInputs(new Array());
 
     let adminWs = null;
     function connectAdminSocket() {
       if (adminWs && (adminWs.readyState === WebSocket.OPEN || adminWs.readyState === WebSocket.CONNECTING)) return;
-      adminWs = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/admin`);
-      adminWs.onopen = () => { document.getElementById('admin-conn-status').textContent = '● 전체 방 실시간 모니터링 중'; };
-      adminWs.onmessage = (ev) => {
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      adminWs = new WebSocket(proto + '://' + location.host + '/ws/admin');
+      adminWs.onopen = function() {
+        document.getElementById('admin-conn-status').textContent = '● 전체 방 실시간 모니터링 중';
+      };
+      adminWs.onmessage = function(ev) {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'rooms_state') {
@@ -120,7 +127,7 @@
           }
         } catch (_) {}
       };
-      adminWs.onclose = () => {
+      adminWs.onclose = function() {
         document.getElementById('admin-conn-status').textContent = '재연결 시도 중...';
         setTimeout(connectAdminSocket, 2000);
       };
@@ -141,21 +148,27 @@
 
     function readThemeInputs() {
       const arr = new Array();
-      for (let i = 0; i < 5; i++) arr.push(document.getElementById(`theme-input-${i}`).value.trim());
+      for (let i = 0; i < 5; i++) {
+        arr.push(document.getElementById('theme-input-' + i).value.trim());
+      }
       return arr;
     }
 
     async function saveThemesAllRooms() {
       const themes = readThemeInputs();
-      if (themes.some(t => !t)) return alert('5개의 테마를 모두 입력해 주세요.');
+      if (themes.some(function(t) { return !t; })) {
+        alert('5개의 테마를 모두 입력해 주세요.');
+        return;
+      }
       const res = await fetch('/api/set-themes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ room_id: 'ALL', themes })
+        body: JSON.stringify({ room_id: 'ALL', themes: themes })
       });
       if (!res.ok) {
         const data = await res.json();
-        return alert(data.detail || '테마 저장에 실패했습니다.');
+        alert(data.detail || '테마 저장에 실패했습니다.');
+        return;
       }
       alert('입력하신 5개 테마가 저장되었습니다. (기존 방 및 새로 생성되는 방 모두 적용)');
       refreshAllRooms();
@@ -163,30 +176,30 @@
 
     async function startRoomThemes(roomId) {
       const themes = readThemeInputs();
-      if (!themes.some(t => !t)) {
+      if (!themes.some(function(t) { return !t; })) {
         await fetch('/api/set-themes', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ room_id: roomId, themes })
+          body: JSON.stringify({ room_id: roomId, themes: themes })
         });
       }
-      const res = await fetch(`/api/start-themes/${encodeURIComponent(roomId)}`, { method: 'POST' });
+      const res = await fetch('/api/start-themes/' + encodeURIComponent(roomId), { method: 'POST' });
       const data = await res.json();
       if (!res.ok) alert(data.detail || '시작 실패');
     }
 
     async function advanceRoomTheme(roomId) {
-      const res = await fetch(`/api/advance-theme/${encodeURIComponent(roomId)}`, { method: 'POST' });
+      const res = await fetch('/api/advance-theme/' + encodeURIComponent(roomId), { method: 'POST' });
       const data = await res.json();
       if (!res.ok) alert(data.detail || '테마 넘기기 실패');
     }
 
     async function resetRoom(roomId) {
-      if (!confirm(`방 #${roomId}을 초기 상태로 리셋하시겠습니까?`)) return;
-      await fetch(`/api/finish/${encodeURIComponent(roomId)}`, { method: 'POST' });
+      if (!confirm('방 #' + roomId + '을 초기 상태로 리셋하시겠습니까?')) return;
+      await fetch('/api/finish/' + encodeURIComponent(roomId), { method: 'POST' });
     }
 
-        function renderRooms(roomsList) {
+    function renderRooms(roomsList) {
       document.getElementById('total-rooms-count').textContent = roomsList.length;
       const container = document.getElementById('rooms-container');
       if (!roomsList.length) {
@@ -202,47 +215,58 @@
         aborted: '참가자 퇴장 종료',
         finished: '라운드 종료'
       };
-      container.innerHTML = roomsList.map(r => {
+      container.innerHTML = roomsList.map(function(r) {
         const people = Array.isArray(r.participants) ? r.participants : new Array();
         const peopleHtml = people.length
-          ? people.map(p => `<span class="participant-chip ${p.gender === 'F' ? 'female' : ''}">${escapeHtml(p.display_name)}</span>`).join('')
+          ? people.map(function(p) {
+              const fCls = p.gender === 'F' ? 'female' : '';
+              return '<span class="participant-chip ' + fCls + '">' + escapeHtml(p.display_name) + '</span>';
+            }).join('')
           : '<span style="color:#94a3b8;">입장한 참가자 없음</span>';
 
         let statusDetail = '';
-        if (r.phase === 'themes') statusDetail = `<strong>테마 ${r.theme_step}/${r.total_theme_steps}:</strong> ${escapeHtml(r.current_theme)}`;
-        else if (r.phase === 'confirm_next') statusDetail = `계속 진행 여부 응답: <strong>${Object.keys(r.next_decisions || {}).length} / ${people.length}명</strong>`;
-        else if (r.phase === 'offline_choice') statusDetail = `오프라인 만남 선택 완료: <strong>${Object.keys(r.offline_choices || {}).length} / ${people.length}명</strong>`;
-        else if ((r.phase === 'result' || r.phase === 'finished') && r.result) statusDetail = `<strong>결과:</strong> ${escapeHtml(r.result.message)}`;
-        else statusDetail = `인원: ${people.length} / 2명`;
+        if (r.phase === 'themes') {
+          statusDetail = '<strong>테마 ' + r.theme_step + '/' + r.total_theme_steps + ':</strong> ' + escapeHtml(r.current_theme);
+        } else if (r.phase === 'confirm_next') {
+          statusDetail = '계속 진행 여부 응답: <strong>' + Object.keys(r.next_decisions || {}).length + ' / ' + people.length + '명</strong>';
+        } else if (r.phase === 'offline_choice') {
+          statusDetail = '오프라인 만남 선택 완료: <strong>' + Object.keys(r.offline_choices || {}).length + ' / ' + people.length + '명</strong>';
+        } else if ((r.phase === 'result' || r.phase === 'finished') && r.result) {
+          statusDetail = '<strong>결과:</strong> ' + escapeHtml(r.result.message);
+        } else {
+          statusDetail = '인원: ' + people.length + ' / 2명';
+        }
 
         const msgs = Array.isArray(r.messages) ? r.messages : new Array();
         const chatHtml = msgs.length
-          ? msgs.map(m => {
+          ? msgs.map(function(m) {
               const cls = m.gender === 'F' ? 'sender-f' : 'sender-m';
-              return `<div class="admin-chat-item"><span class="${cls}">${escapeHtml(m.display_name)}</span><span class="msg-time">${escapeHtml(m.time || '')}</span>: ${escapeHtml(m.text)}</div>`;
+              return '<div class="admin-chat-item"><span class="' + cls + '">' + escapeHtml(m.display_name) + '</span><span class="msg-time">' + escapeHtml(m.time || '') + '</span>: ' + escapeHtml(m.text) + '</div>';
             }).join('')
           : '<span style="color:#94a3b8;">아직 대화 내역이 없습니다.</span>';
 
-        return [
-          '<div class="room-card">',
-          '<div class="room-header">',
-          `<span class="room-title">🚪 방 #${escapeHtml(r.room_id)}</span>`,
-          `<span class="phase-badge">${phaseLabels[r.phase] || r.phase}</span>`,
-          '</div>',
-          `<div>${peopleHtml}</div>`,
-          `<div class="room-detail-box">${statusDetail}</div>`,
-          `<div class="admin-chat-log" id="admin-chat-${escapeHtml(r.room_id)}">${chatHtml}</div>`,
-          '<div class="btn-row">',
-          `<button class="btn-sky" onclick="startRoomThemes('${escapeHtml(r.room_id)}')">테마 시작</button>`,
-          `<button onclick="advanceRoomTheme('${escapeHtml(r.room_id)}')">테마 넘기기</button>`,
-          `<button class="btn-outline" onclick="resetRoom('${escapeHtml(r.room_id)}')">방 초기화</button>`,
-          '</div>',
-          '</div>'
-        ].join('');
+        const rid = escapeHtml(r.room_id);
+        return '<div class="room-card">' +
+          '<div class="room-header">' +
+          '<span class="room-title">🚪 방 #' + rid + '</span>' +
+          '<span class="phase-badge">' + (phaseLabels[r.phase] || r.phase) + '</span>' +
+          '</div>' +
+          '<div>' + peopleHtml + '</div>' +
+          '<div class="room-detail-box">' + statusDetail + '</div>' +
+          '<div class="admin-chat-log" id="admin-chat-' + rid + '">' + chatHtml + '</div>' +
+          '<div class="btn-row">' +
+          '<button class="btn-sky" onclick="startRoomThemes(\'' + rid + '\')">테마 시작</button>' +
+          '<button onclick="advanceRoomTheme(\'' + rid + '\')">테마 넘기기</button>' +
+          '<button class="btn-outline" onclick="resetRoom(\'' + rid + '\')">방 초기화</button>' +
+          '</div>' +
+          '</div>';
       }).join('');
 
-      roomsList.forEach(r => {
-        const el = document.getElementById(`admin-chat-${r.room_id}`);
+      roomsList.forEach(function(r) {
+        const el = document.getElementById('admin-chat-' + r.room_id);
         if (el) el.scrollTop = el.scrollHeight;
       });
     }
+  </script>
+</body>
+</html>
